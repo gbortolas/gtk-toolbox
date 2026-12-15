@@ -45,7 +45,8 @@ exec "$HERE/usr/bin/wallpaper-slideshow-ui" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 
-OUT="$DIST/WallpaperSlideshow-${VERSION}-x86_64.AppImage"
+OUT="$DIST/WallpaperSlideshow-${VERSION}-$(uname -m).AppImage"
+export ARCH="${ARCH:-$(uname -m)}"
 # sem FUSE no host? extraímos e rodamos o appimagetool via --appimage-extract-and-run
 if "$TOOL" --appimage-extract-and-run "$APPDIR" "$OUT" 2>/dev/null || \
    "$TOOL" "$APPDIR" "$OUT"; then

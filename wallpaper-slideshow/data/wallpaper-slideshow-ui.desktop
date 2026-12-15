@@ -5,4 +5,4 @@ Comment=Configura o slideshow de wallpapers (pasta, intervalo, ativar/desativar)
 Exec=wallpaper-slideshow-ui
 Icon=wallpaper-slideshow
 Terminal=false
-Categories=GNOME;GTK;Utility;Settings;
+Categories=Utility;
