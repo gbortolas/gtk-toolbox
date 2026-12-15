@@ -18,8 +18,7 @@ SYSTEM_TIMER = Path('/lib/systemd/user/wallpaper-slideshow.timer')
 TIMER_UNIT = 'wallpaper-slideshow.timer'
 SCRIPT = HOME / '.local/bin/wallpaper-slideshow'
 IMG_EXTS = {'.jpg', '.jpeg', '.png', '.webp'}
-PRESETS = [(15, '15 minutos'), (30, '30 minutos'), (60, '1 hora'),
-           (120, '2 horas'), (360, '6 horas'), (720, '12 horas')]
+UNITS = [('segundos', 's'), ('minutos', 'min'), ('horas', 'h')]
 
 TIMER_TEMPLATE = """[Unit]
 Description=Dispara o wallpaper-slideshow periodicamente
@@ -75,17 +74,20 @@ def ensure_timer_file():
     return USER_TIMER
 
 
-def read_interval_min():
+def read_interval():
+    """Lê (valor, sufixo systemd) do timer. Sufixos: s, min, h."""
     path = ensure_timer_file()
-    m = re.search(r'^OnUnitActiveSec=(\d+)min', path.read_text(), re.M)
-    return int(m.group(1)) if m else 30
+    m = re.search(r'^OnUnitActiveSec=(\d+)\s*(s|min|h)?', path.read_text(), re.M)
+    if not m:
+        return 30, 'min'
+    return int(m.group(1)), (m.group(2) or 's')
 
 
-def write_interval_min(minutes):
+def write_interval(value, suffix):
     path = ensure_timer_file()
     txt = path.read_text()
     path.write_text(
-        re.sub(r'^OnUnitActiveSec=.*$', f'OnUnitActiveSec={minutes}min', txt, flags=re.M))
+        re.sub(r'^OnUnitActiveSec=.*$', f'OnUnitActiveSec={value}{suffix}', txt, flags=re.M))
     run('systemctl', '--user', 'daemon-reload')
 
 
@@ -141,17 +143,15 @@ class SlideshowUI(Gtk.Window):
         self.count_lbl = Gtk.Label(label='', xalign=0)
         grid.attach(self.count_lbl, 0, 2, 1, 1)
 
-        # intervalo
-        grid.attach(Gtk.Label(label='Intervalo:', xalign=0), 0, 3, 1, 1)
+        # intervalo: um valor + uma unidade (sem presets)
+        grid.attach(Gtk.Label(label='Trocar a cada:', xalign=0), 0, 3, 1, 1)
         box_iv = Gtk.Box(spacing=6)
-        self.spin = Gtk.SpinButton.new_with_range(1, 1440, 5)
+        self.spin = Gtk.SpinButton.new_with_range(1, 9999, 1)
         box_iv.pack_start(self.spin, False, False, 0)
-        box_iv.pack_start(Gtk.Label(label='min'), False, False, 0)
-        preset = Gtk.ComboBoxText()
-        for minutes, name in PRESETS:
-            preset.append_text(name)
-        preset.connect('changed', self.on_preset)
-        box_iv.pack_start(preset, False, False, 0)
+        self.unit_combo = Gtk.ComboBoxText()
+        for name, _suffix in UNITS:
+            self.unit_combo.append_text(name)
+        box_iv.pack_start(self.unit_combo, False, False, 0)
         btn_apply = Gtk.Button(label='Aplicar')
         btn_apply.connect('clicked', self.on_apply_interval)
         box_iv.pack_start(btn_apply, False, False, 0)
@@ -186,8 +186,10 @@ class SlideshowUI(Gtk.Window):
         self.folder_lbl.set_text(self.dirpath)
         n = count_images(self.dirpath)
         self.count_lbl.set_text(f'{n} imagens')
-        minutes = read_interval_min()
-        self.spin.set_value(minutes)
+        value, suffix = read_interval()
+        idx = next((i for i, (_n, s) in enumerate(UNITS) if s == suffix), 1)
+        self.spin.set_value(value)
+        self.unit_combo.set_active(idx)
         self.switch.set_active(timer_enabled())
         self.update_preview()
 
@@ -214,18 +216,15 @@ class SlideshowUI(Gtk.Window):
             self.refresh()
         dlg.destroy()
 
-    def on_preset(self, combo):
-        minutes, _name = PRESETS[combo.get_active()]
-        self.spin.set_value(minutes)
-
     def on_apply_interval(self, _btn):
-        minutes = int(self.spin.get_value())
+        value = int(self.spin.get_value())
+        name, suffix = UNITS[self.unit_combo.get_active()]
         try:
-            write_interval_min(minutes)
+            write_interval(value, suffix)
         except OSError as exc:
             self.set_status(f'Erro ao gravar timer: {exc}', ok=False)
             return
-        self.set_status(f'Intervalo aplicado: a cada {minutes} min')
+        self.set_status(f'Intervalo aplicado: a cada {value} {name}')
 
     def on_toggle(self, _switch, state):
         set_timer(state)

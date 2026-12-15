@@ -11,44 +11,23 @@ Objetivo: instalar, manter e empacotar apps de usuário sem depender de arquivos
 
 ## Instalação
 
-### Uma linha (recomendado)
+Um jeito só, sem sudo, em nível de usuário (`~/.local`):
 
 ```bash
 git clone https://github.com/gbortolas/gtk-toolbox.git
 cd gtk-toolbox
-./install.sh          # builda o .deb se preciso, pede sudo e instala
-./install.sh --user   # ou instala em ~/.local, sem sudo
+./install.sh        # copia scripts, cria e ativa o timer systemd
 ```
 
-### Usuário (qualquer distro com Python 3 + GTK3)
+Para remover: `./wallpaper-slideshow/uninstall.sh`
 
-```bash
-cd wallpaper-slideshow
-./install.sh        # instala em ~/.local (user-level, sem sudo)
-./uninstall.sh      # remove
-```
+> Unidades systemd de **usuário** (`~/.config/systemd/user`) não precisam de
+> sudo — só unidades de sistema (`/etc/systemd/system`) exigiriam root.
 
-### Pacote .deb (Ubuntu / Debian / Pop!_OS)
+### Formatos de distribuição (opcional)
 
-```bash
-make deb            # gera dist/wallpaper-slideshow_<versão>_all.deb
-sudo apt install ./dist/wallpaper-slideshow_*_all.deb
-# pronto: o postinst ativa o timer automaticamente (sessão gráfica ativa).
-# Se instalou em ambiente headless, ative na mão:
-#   systemctl --user enable --now wallpaper-slideshow.timer
-```
-
-### AppImage (qualquer distro, sem instalar)
-
-```bash
-make appimage       # baixa o appimagetool na primeira vez
-chmod +x dist/WallpaperSlideshow-*.AppImage
-./dist/WallpaperSlideshow-*.AppImage
-```
-
-> Nota: o AppImage empacota os nossos scripts, mas usa o Python/GTK3 do sistema
-> (requer `python3-gi` + `gir1.2-gtk-3.0` no host — presente por padrão em
-> Ubuntu/Pop/Debian/Fedora). Bundlar o runtime completo fica pro roadmap.
+`make deb` e `make appimage` geram pacotes para quem preferir instalar sem
+clonar o repo — os binários já prontos estão nas [releases do GitHub](https://github.com/gbortolas/gtk-toolbox/releases).
 
 ## Configuração
 
