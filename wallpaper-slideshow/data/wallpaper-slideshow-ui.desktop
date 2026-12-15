@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Slideshow
+Comment=Configura o slideshow de wallpapers (pasta, intervalo, ativar/desativar)
+Exec=wallpaper-slideshow-ui
+Icon=wallpaper-slideshow
+Terminal=false
+Categories=GNOME;GTK;Utility;Settings;

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# wallpaper-slideshow — troca o wallpaper do GNOME por uma imagem aleatória.
+# Config: ~/.config/wallpaper-slideshow/config (KEY=VALUE, opcional)
+#   WALLPAPER_DIR  pasta das imagens   (padrão: ~/Pictures/wallpapers)
+# Sem extensão: só gsettings, zero risco pro shell.
+set -euo pipefail
+
+CONFIG_FILE="${WALLPAPER_SLIDESHOW_CONFIG:-$HOME/.config/wallpaper-slideshow/config}"
+if [[ -f "$CONFIG_FILE" ]]; then
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+fi
+
+WALLPAPER_DIR="${WALLPAPER_DIR:-$HOME/Pictures/wallpapers}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+
+shopt -s nullglob nocaseglob
+imgs=( "$WALLPAPER_DIR"/*.jpg "$WALLPAPER_DIR"/*.jpeg "$WALLPAPER_DIR"/*.png "$WALLPAPER_DIR"/*.webp )
+(( ${#imgs[@]} > 0 )) || { echo "nenhuma imagem em $WALLPAPER_DIR" >&2; exit 1; }
+
+pick="$(shuf -n 1 -e "${imgs[@]}")"
+uri="file://$pick"
+
+gsettings set org.gnome.desktop.background picture-uri "$uri"
+# espelha no modo escuro também (schema pode não existir em GNOME antigo)
+gsettings set org.gnome.desktop.background picture-uri-dark "$uri" 2>/dev/null || true
+
+echo "wallpaper trocado para: $pick"

@@ -1,0 +1,7 @@
+dist/
+__pycache__/
+*.pyc
+*.deb
+*.AppImage
+.AppImageRoot/
+appimagetool*

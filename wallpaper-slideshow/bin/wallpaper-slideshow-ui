@@ -1,0 +1,216 @@
+#!/usr/bin/python3
+# wallpaper-slideshow-ui — UI GTK3 pra configurar o slideshow de wallpapers.
+# Zero código dentro do gnome-shell: só lê/escreve config, timer systemd e gsettings.
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GdkPixbuf, GLib  # noqa: E402
+
+HOME = Path.home()
+CONFIG_FILE = HOME / '.config/wallpaper-slideshow/config'
+TIMER_FILE = HOME / '.config/systemd/user/wallpaper-slideshow.timer'
+TIMER_UNIT = 'wallpaper-slideshow.timer'
+SCRIPT = HOME / '.local/bin/wallpaper-slideshow'
+IMG_EXTS = {'.jpg', '.jpeg', '.png', '.webp'}
+PRESETS = [(15, '15 minutos'), (30, '30 minutos'), (60, '1 hora'),
+           (120, '2 horas'), (360, '6 horas'), (720, '12 horas')]
+
+
+def run(*args):
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def read_config():
+    cfg = {'WALLPAPER_DIR': str(HOME / 'Pictures/wallpapers')}
+    if CONFIG_FILE.exists():
+        for line in CONFIG_FILE.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, val = line.split('=', 1)
+            val = val.strip().strip('"').strip("'").replace('$HOME', str(HOME))
+            cfg[key.strip()] = val
+    return cfg
+
+
+def write_config(dirpath):
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(f'WALLPAPER_DIR="{dirpath}"\n')
+
+
+def read_interval_min():
+    if TIMER_FILE.exists():
+        m = re.search(r'^OnUnitActiveSec=(\d+)min', TIMER_FILE.read_text(), re.M)
+        if m:
+            return int(m.group(1))
+    return 30
+
+
+def write_interval_min(minutes):
+    txt = TIMER_FILE.read_text()
+    TIMER_FILE.write_text(
+        re.sub(r'^OnUnitActiveSec=.*$', f'OnUnitActiveSec={minutes}min', txt, flags=re.M))
+    run('systemctl', '--user', 'daemon-reload')
+
+
+def timer_enabled():
+    return run('systemctl', '--user', 'is-enabled', TIMER_UNIT).stdout.strip() == 'enabled'
+
+
+def set_timer(enabled):
+    if enabled:
+        run('systemctl', '--user', 'enable', '--now', TIMER_UNIT)
+    else:
+        run('systemctl', '--user', 'disable', '--now', TIMER_UNIT)
+
+
+def current_wallpaper():
+    out = run('gsettings', 'get', 'org.gnome.desktop.background', 'picture-uri').stdout.strip()
+    m = re.match(r'file://(.+)', out)
+    return Path(m.group(1)) if m else None
+
+
+def count_images(dirpath):
+    try:
+        return sum(1 for p in Path(dirpath).iterdir() if p.suffix.lower() in IMG_EXTS)
+    except OSError:
+        return 0
+
+
+class SlideshowUI(Gtk.Window):
+    def __init__(self):
+        super().__init__(title='Wallpaper Slideshow')
+        self.set_default_size(460, -1)
+        self.connect('destroy', Gtk.main_quit)
+
+        grid = Gtk.Grid(row_spacing=10, column_spacing=10,
+                        margin_top=14, margin_bottom=14,
+                        margin_start=14, margin_end=14)
+        self.add(grid)
+
+        # preview do wallpaper atual
+        self.preview = Gtk.Image()
+        frame = Gtk.Frame()
+        frame.add(self.preview)
+        grid.attach(frame, 0, 0, 2, 1)
+
+        # pasta
+        grid.attach(Gtk.Label(label='Pasta:', xalign=0), 0, 1, 1, 1)
+        self.folder_lbl = Gtk.Label(xalign=0)
+        self.folder_lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
+        grid.attach(self.folder_lbl, 1, 1, 1, 1)
+        btn_folder = Gtk.Button(label='Escolher pasta…')
+        btn_folder.connect('clicked', self.on_folder)
+        grid.attach(btn_folder, 1, 2, 1, 1)
+        self.count_lbl = Gtk.Label(label='', xalign=0)
+        grid.attach(self.count_lbl, 0, 2, 1, 1)
+
+        # intervalo
+        grid.attach(Gtk.Label(label='Intervalo:', xalign=0), 0, 3, 1, 1)
+        box_iv = Gtk.Box(spacing=6)
+        self.spin = Gtk.SpinButton.new_with_range(1, 1440, 5)
+        box_iv.pack_start(self.spin, False, False, 0)
+        box_iv.pack_start(Gtk.Label(label='min'), False, False, 0)
+        preset = Gtk.ComboBoxText()
+        for minutes, name in PRESETS:
+            preset.append_text(name)
+        preset.connect('changed', self.on_preset)
+        box_iv.pack_start(preset, False, False, 0)
+        btn_apply = Gtk.Button(label='Aplicar')
+        btn_apply.connect('clicked', self.on_apply_interval)
+        box_iv.pack_start(btn_apply, False, False, 0)
+        grid.attach(box_iv, 1, 3, 1, 1)
+
+        # liga/desliga
+        self.switch = Gtk.Switch(halign=Gtk.Align.START)
+        self.switch.connect('state-set', self.on_toggle)
+        grid.attach(Gtk.Label(label='Ativo (troca automática):', xalign=0), 0, 4, 1, 1)
+        grid.attach(self.switch, 1, 4, 1, 1)
+
+        # ação imediata
+        btn_now = Gtk.Button(label='Trocar wallpaper agora')
+        btn_now.connect('clicked', self.on_change_now)
+        grid.attach(btn_now, 0, 5, 2, 1)
+
+        # status
+        self.status = Gtk.Label(label='', xalign=0)
+        grid.attach(self.status, 0, 6, 2, 1)
+
+        self.refresh()
+        self.show_all()
+
+    # ---------- helpers de UI ----------
+    def set_status(self, msg, ok=True):
+        markup = '<span foreground="#2e7d32">' if ok else '<span foreground="#c62828"'
+        self.status.set_markup(f'{markup}{GLib.markup_escape_text(msg)}</span>')
+
+    def refresh(self):
+        cfg = read_config()
+        self.dirpath = cfg['WALLPAPER_DIR']
+        self.folder_lbl.set_text(self.dirpath)
+        n = count_images(self.dirpath)
+        self.count_lbl.set_text(f'{n} imagens')
+        minutes = read_interval_min()
+        self.spin.set_value(minutes)
+        self.switch.set_active(timer_enabled())
+        self.update_preview()
+
+    def update_preview(self):
+        wp = current_wallpaper()
+        try:
+            pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(wp), 420, 236, True)
+            self.preview.set_from_pixbuf(pix)
+        except Exception:
+            self.preview.set_from_icon_name('image-missing', Gtk.IconSize.DIALOG)
+
+    # ---------- callbacks ----------
+    def on_folder(self, _btn):
+        dlg = Gtk.FileChooserDialog(title='Escolher pasta de wallpapers',
+                                    action=Gtk.FileChooserAction.SELECT_FOLDER)
+        dlg.add_buttons('Cancelar', Gtk.ResponseType.CANCEL,
+                        'Abrir', Gtk.ResponseType.OK)
+        if Path(self.dirpath).is_dir():
+            dlg.set_current_folder(self.dirpath)
+        if dlg.run() == Gtk.ResponseType.OK:
+            chosen = dlg.get_filename()
+            write_config(chosen)
+            self.set_status(f'Pasta alterada para {chosen}')
+            self.refresh()
+        dlg.destroy()
+
+    def on_preset(self, combo):
+        minutes, _name = PRESETS[combo.get_active()]
+        self.spin.set_value(minutes)
+
+    def on_apply_interval(self, _btn):
+        minutes = int(self.spin.get_value())
+        try:
+            write_interval_min(minutes)
+        except OSError as exc:
+            self.set_status(f'Erro ao gravar timer: {exc}', ok=False)
+            return
+        self.set_status(f'Intervalo aplicado: a cada {minutes} min')
+
+    def on_toggle(self, _switch, state):
+        set_timer(state)
+        self.set_status('Slideshow ativado' if state else 'Slideshow desativado',
+                        ok=state or True)
+        return False  # deixa o GTK gerenciar o estado do switch
+
+    def on_change_now(self, _btn):
+        res = run(str(SCRIPT))
+        if res.returncode == 0:
+            pick = res.stdout.strip().split(': ', 1)[-1]
+            self.set_status(f'Trocado: {Path(pick).name}')
+            self.update_preview()
+        else:
+            self.set_status(res.stderr.strip() or 'Falha ao trocar', ok=False)
+
+
+if __name__ == '__main__':
+    win = SlideshowUI()
+    Gtk.main()
