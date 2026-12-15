@@ -34,6 +34,10 @@ chmod +x dist/WallpaperSlideshow-*.AppImage
 ./dist/WallpaperSlideshow-*.AppImage
 ```
 
+> Nota: o AppImage empacota os nossos scripts, mas usa o Python/GTK3 do sistema
+> (requer `python3-gi` + `gir1.2-gtk-3.0` no host — presente por padrão em
+> Ubuntu/Pop/Debian/Fedora). Bundlar o runtime completo fica pro roadmap.
+
 ## Configuração
 
 - `~/.config/wallpaper-slideshow/config` — `WALLPAPER_DIR="caminho"` (pasta das imagens)
