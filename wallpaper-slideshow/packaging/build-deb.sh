@@ -40,6 +40,25 @@ Description: Slideshow de wallpapers para GNOME sem extensao
  gnome-shell: o desktop nao trava por causa disso.
 EOF
 
+# postinst: ativa o timer do usuário automaticamente quando a instalação
+# acontece via sudo numa sessão gráfica ativa (caso normal). Silencioso
+# quando não dá (headless, sem sessão) — nesse caso é 1 comando manual.
+cat > "$PKG/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+U="${SUDO_USER:-$(logname 2>/dev/null || echo root)}"
+[ "$U" = "root" ] && exit 0
+UID_N=$(id -u "$U" 2>/dev/null) || exit 0
+RT="/run/user/$UID_N"
+[ -d "$RT" ] || exit 0
+export XDG_RUNTIME_DIR="$RT"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus"
+systemctl --user enable --now wallpaper-slideshow.timer >/dev/null 2>&1 ||
+  systemctl --user enable wallpaper-slideshow.timer >/dev/null 2>&1 || true
+exit 0
+EOF
+chmod 0755 "$PKG/DEBIAN/postinst"
+
 mkdir -p "$DIST"
 dpkg-deb --build --root-owner-group "$PKG" "$DIST/wallpaper-slideshow_${VERSION}_all.deb"
 echo "✓ gerado: $DIST/wallpaper-slideshow_${VERSION}_all.deb"

@@ -24,8 +24,9 @@ cd wallpaper-slideshow
 ```bash
 make deb            # gera dist/wallpaper-slideshow_<versão>_all.deb
 sudo apt install ./dist/wallpaper-slideshow_*_all.deb
-# o dpkg não tem sessão do usuário, então ative o timer uma vez:
-systemctl --user enable --now wallpaper-slideshow.timer
+# pronto: o postinst ativa o timer automaticamente (sessão gráfica ativa).
+# Se instalou em ambiente headless, ative na mão:
+#   systemctl --user enable --now wallpaper-slideshow.timer
 ```
 
 ### AppImage (qualquer distro, sem instalar)
