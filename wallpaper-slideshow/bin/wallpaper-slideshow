@@ -1,29 +1,58 @@
 #!/usr/bin/env bash
-# wallpaper-slideshow — troca o wallpaper do GNOME por uma imagem aleatória.
-# Config: ~/.config/wallpaper-slideshow/config (KEY=VALUE, opcional)
-#   WALLPAPER_DIR  pasta das imagens   (padrão: ~/Pictures/wallpapers)
-# Sem extensão: só gsettings, zero risco pro shell.
+# wallpaper-slideshow — troca o wallpaper do GNOME por imagem de uma pasta.
+# Modos (WALLPAPER_MODE no config): shuffle (padrão) | sequential
+#   shuffle:    sorteia uma imagem aleatória
+#   sequential: aplica a próxima na ordem alfabética (estado em state)
 set -euo pipefail
 
 CONFIG_FILE="${WALLPAPER_SLIDESHOW_CONFIG:-$HOME/.config/wallpaper-slideshow/config}"
+CONF_DIR="$(dirname "$CONFIG_FILE")"
+STATE_FILE="$CONF_DIR/state"
+
+# config do usuário (WALLPAPER_DIR, WALLPAPER_MODE)
 if [[ -f "$CONFIG_FILE" ]]; then
   # shellcheck disable=SC1090
   source "$CONFIG_FILE"
 fi
 
 WALLPAPER_DIR="${WALLPAPER_DIR:-$HOME/Pictures/wallpapers}"
+MODE="${WALLPAPER_MODE:-shuffle}"
+
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 
-shopt -s nullglob nocaseglob
-imgs=( "$WALLPAPER_DIR"/*.jpg "$WALLPAPER_DIR"/*.jpeg "$WALLPAPER_DIR"/*.png "$WALLPAPER_DIR"/*.webp )
+# lista ordenada, robusta a espaços/quebras no nome
+mapfile -d '' -t imgs < <(
+  find "$WALLPAPER_DIR" -maxdepth 1 -type f \
+    \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \) \
+    -print0 | sort -z
+)
 (( ${#imgs[@]} > 0 )) || { echo "nenhuma imagem em $WALLPAPER_DIR" >&2; exit 1; }
 
-pick="$(shuf -n 1 -e "${imgs[@]}")"
-uri="file://$pick"
+n=${#imgs[@]}
+if [[ "$MODE" == "sequential" ]]; then
+  last=""
+  if [[ -f "$STATE_FILE" ]]; then
+    last="$(basename "$(cat "$STATE_FILE" 2>/dev/null)" 2>/dev/null || true)"
+  fi
+  idx=0
+  for i in "${!imgs[@]}"; do
+    if [[ -n "$last" && "$(basename "${imgs[i]}")" == "$last" ]]; then
+      idx=$(( (i + 1) % n ))
+      break
+    fi
+  done
+  pick="${imgs[$idx]}"
+else
+  pick="$(shuf -n 1 -e "${imgs[@]}")"
+fi
 
+mkdir -p "$CONF_DIR"
+printf '%s\n' "$pick" > "$STATE_FILE"
+
+uri="file://$pick"
 gsettings set org.gnome.desktop.background picture-uri "$uri"
 # espelha no modo escuro também (schema pode não existir em GNOME antigo)
 gsettings set org.gnome.desktop.background picture-uri-dark "$uri" 2>/dev/null || true
 
-echo "wallpaper trocado para: $pick"
+echo "wallpaper trocado para: $pick (modo $MODE)"
