@@ -41,12 +41,20 @@ Description: Slideshow de wallpapers para GNOME sem extensao
 EOF
 
 # postinst: ativa o timer do usuário automaticamente quando a instalação
-# acontece via sudo numa sessão gráfica ativa (caso normal). Silencioso
-# quando não dá (headless, sem sessão) — nesse caso é 1 comando manual.
+# acontece numa sessão gráfica ativa (duplo clique via PackageKit ou apt via
+# sudo). Silencioso quando não dá (headless) — nesse caso é 1 comando manual.
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
-U="${SUDO_USER:-$(logname 2>/dev/null || echo root)}"
+U="${SUDO_USER:-}"
+if [ -z "$U" ] || [ "$U" = "root" ]; then
+  # PackageKit não exporta SUDO_USER: pega o usuário da sessão gráfica ativa
+  U="$(loginctl list-sessions --no-legend 2>/dev/null |
+        awk '$3 == "seat0" && $2 != "root" {print $2; exit}')"
+fi
+if [ -z "$U" ]; then
+  U="$(logname 2>/dev/null || echo root)"
+fi
 [ "$U" = "root" ] && exit 0
 UID_N=$(id -u "$U" 2>/dev/null) || exit 0
 RT="/run/user/$UID_N"

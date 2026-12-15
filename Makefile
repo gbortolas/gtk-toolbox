@@ -1,20 +1,9 @@
-VERSION := 1.0.5
+VERSION := 2.0.0
 
-.PHONY: install uninstall deb appimage dist clean test
-
-install:
-	./wallpaper-slideshow/install.sh
-
-uninstall:
-	./wallpaper-slideshow/uninstall.sh
+.PHONY: deb test clean
 
 deb:
 	./wallpaper-slideshow/packaging/build-deb.sh $(VERSION)
-
-appimage:
-	./wallpaper-slideshow/packaging/build-appimage.sh $(VERSION)
-
-dist: deb appimage
 
 test:
 	python3 -m py_compile wallpaper-slideshow/bin/wallpaper-slideshow-ui

@@ -1,42 +1,53 @@
 # gtk-toolbox
 
-Coleção de utilitários GTK para o desktop Linux, cada um em seu próprio subdiretório.
-Objetivo: instalar, manter e empacotar apps de usuário sem depender de arquivos soltos.
+Coleção de utilitários GTK para o desktop Linux. Hoje: **wallpaper-slideshow**.
 
-## Apps
+## wallpaper-slideshow
 
-| App | Descrição |
-|-----|-----------|
-| [wallpaper-slideshow](wallpaper-slideshow/) | Troca o wallpaper do GNOME por uma imagem aleatória de uma pasta, agendado por systemd user timer. **Sem extensão** — zero código dentro do gnome-shell. |
+Troca o wallpaper do GNOME por uma imagem aleatória (ou em sequência) de uma
+pasta, agendado por systemd user timer. **Sem extensão do gnome-shell** —
+nenhum código roda dentro do shell, então o desktop não trava por causa dele.
 
-## Instalação
+## Instalação (um jeito só: o .deb)
 
-Um jeito só, sem sudo, em nível de usuário (`~/.local`):
+Duplo clique no `.deb` (ou `sudo apt install ./wallpaper-slideshow_*.deb`).
+O instalador pede a senha **uma vez** — é do formato: dpkg escreve em
+`/usr`, caminho de sistema. Depois disso não precisa de mais nada: o postinst
+ativa o timer do usuário automaticamente.
 
 ```bash
-git clone https://github.com/gbortolas/gtk-toolbox.git
-cd gtk-toolbox
-./install.sh        # copia scripts, cria e ativa o timer systemd
+# builds (precisa só de dpkg-deb):
+make deb        # gera dist/wallpaper-slideshow_<versão>_all.deb
+make test       # checagem de sintaxe
 ```
 
-Para remover: `./wallpaper-slideshow/uninstall.sh`
+## Desinstalação
 
-> Unidades systemd de **usuário** (`~/.config/systemd/user`) não precisam de
-> sudo — só unidades de sistema (`/etc/systemd/system`) exigiriam root.
-
-### Formatos de distribuição (opcional)
-
-`make deb` e `make appimage` geram pacotes para quem preferir instalar sem
-clonar o repo — os binários já prontos estão nas [releases do GitHub](https://github.com/gbortolas/gtk-toolbox/releases).
+```bash
+sudo apt remove wallpaper-slideshow
+```
 
 ## Configuração
 
-- `~/.config/wallpaper-slideshow/config` — `WALLPAPER_DIR="caminho"` (pasta das imagens)
-- `~/.config/systemd/user/wallpaper-slideshow.timer` — intervalo (`OnUnitActiveSec`)
-- UI gráfica: app **Wallpaper Slideshow** no menu de aplicações
+Tudo em nível de usuário, sem sudo:
 
-## Roadmap
+- `~/.config/wallpaper-slideshow/config` — `WALLPAPER_DIR` (pasta das imagens)
+  e `WALLPAPER_MODE` (`shuffle` ou `sequential`)
+- `~/.config/wallpaper-slideshow/state` — última imagem aplicada (modo sequencial)
+- `~/.config/systemd/user/wallpaper-slideshow.timer` — override de intervalo
+  (criado pelo app ao aplicar um intervalo novo)
+- App **Wallpaper Slideshow** no menu de apps: preview atual/próxima, pasta,
+  intervalo com unidade (segundos/minutos/horas), modo, ativar/desativar
 
-- [ ] Flatpak (distribuição via flathub)
-- [ ] CI no GitHub Actions (build de deb + AppImage a cada tag)
-- [ ] mais apps na caixa de ferramentas
+## Notas
+
+- O timer roda como **systemd de usuário** (`~/.config/systemd/user`), por isso
+  a instalação em si é a única parte que exige root.
+- Se a instalação foi feita em ambiente headless (sem sessão gráfica), o
+  postinst não consegue ativar o timer; nesse caso rode uma vez:
+  `systemctl --user enable --now wallpaper-slideshow.timer`
+- Logs: `journalctl --user -u wallpaper-slideshow`
+- Se você tinha a instalação antiga em `~/.local` (a via `install.sh`, que
+  saiu do repo), remova as cópias antes de instalar o .deb, senão elas
+  continuariam tendo precedência no PATH:
+  `rm ~/.local/bin/wallpaper-slideshow ~/.local/bin/wallpaper-slideshow-ui`
