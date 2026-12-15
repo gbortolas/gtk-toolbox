@@ -8,6 +8,7 @@ from pathlib import Path
 
 import gi
 gi.require_version('Gtk', '3.0')
+gi.require_version('GdkPixbuf', '2.0')
 from gi.repository import Gtk, GdkPixbuf, GLib  # noqa: E402
 
 HOME = Path.home()
@@ -130,7 +131,8 @@ def set_timer(enabled):
 # ---------------- imagens / wallpaper ----------------
 
 def current_wallpaper():
-    out = run('gsettings', 'get', 'org.gnome.desktop.background', 'picture-uri').stdout.strip()
+    out = run('gsettings', 'get', 'org.gnome.desktop.background',
+              'picture-uri').stdout.strip().strip("'\"")
     m = re.match(r'file://(.+)', out)
     return Path(m.group(1)) if m else None
 
@@ -170,11 +172,33 @@ class SlideshowUI(Gtk.Window):
                         margin_start=14, margin_end=14)
         self.add(grid)
 
-        # preview do wallpaper atual
-        frame = Gtk.Frame()
+        # previews lado a lado: atual e próxima
+        previews = Gtk.Box(spacing=10)
+
+        cur_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        cur_box.pack_start(Gtk.Label(label='Atual'), False, False, 0)
+        cur_frame = Gtk.Frame()
         self.preview = Gtk.Image()
-        frame.add(self.preview)
-        grid.attach(frame, 0, 0, 2, 1)
+        cur_frame.add(self.preview)
+        cur_box.pack_start(cur_frame, True, True, 0)
+
+        nxt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        nxt_box.pack_start(Gtk.Label(label='Próxima'), False, False, 0)
+        self.next_frame = Gtk.Frame()
+        nxt_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.next_img = Gtk.Image()
+        self.next_ph = Gtk.Label(label='🎲 sorteado\na cada troca')
+        self.next_lbl = Gtk.Label(label='')
+        self.next_lbl.set_line_wrap(True)
+        nxt_inner.pack_start(self.next_img, True, True, 0)
+        nxt_inner.pack_start(self.next_ph, True, True, 0)
+        nxt_inner.pack_start(self.next_lbl, False, False, 0)
+        self.next_frame.add(nxt_inner)
+        nxt_box.pack_start(self.next_frame, True, True, 0)
+
+        previews.pack_start(cur_box, True, True, 0)
+        previews.pack_start(nxt_box, True, True, 0)
+        grid.attach(previews, 0, 0, 2, 1)
 
         # pasta
         grid.attach(Gtk.Label(label='Pasta:', xalign=0), 0, 1, 1, 1)
@@ -209,32 +233,21 @@ class SlideshowUI(Gtk.Window):
         self.mode_combo.connect('changed', self.on_mode)
         grid.attach(self.mode_combo, 1, 4, 1, 1)
 
-        # preview da próxima (só no modo sequencial)
-        self.next_box = Gtk.Box(spacing=10)
-        self.next_img = Gtk.Image()
-        next_frame = Gtk.Frame()
-        next_frame.add(self.next_img)
-        self.next_box.pack_start(next_frame, False, False, 0)
-        self.next_lbl = Gtk.Label(label='', xalign=0)
-        self.next_lbl.set_line_wrap(True)
-        self.next_box.pack_start(self.next_lbl, True, True, 0)
-        grid.attach(self.next_box, 0, 5, 2, 1)
-
         # ação imediata (no modo sequencial = próxima)
         self.btn_now = Gtk.Button(label='Próximo wallpaper ➜')
         self.btn_now.connect('clicked', self.on_change_now)
-        grid.attach(self.btn_now, 0, 6, 2, 1)
+        grid.attach(self.btn_now, 0, 5, 2, 1)
 
         # liga/desliga
         self.switch = Gtk.Switch(halign=Gtk.Align.START)
         self.switch.connect('state-set', self.on_toggle)
-        grid.attach(Gtk.Label(label='Ativo (troca automática):', xalign=0), 0, 7, 1, 1)
-        grid.attach(self.switch, 1, 7, 1, 1)
+        grid.attach(Gtk.Label(label='Ativo (troca automática):', xalign=0), 0, 6, 1, 1)
+        grid.attach(self.switch, 1, 6, 1, 1)
 
         # status
         self.status = Gtk.Label(label='', xalign=0)
         self.status.set_line_wrap(True)
-        grid.attach(self.status, 0, 8, 2, 1)
+        grid.attach(self.status, 0, 7, 2, 1)
 
         self.refresh()
         self.show_all()
@@ -265,7 +278,7 @@ class SlideshowUI(Gtk.Window):
     def update_previews(self):
         wp = current_wallpaper()
         try:
-            pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(wp), 420, 236, True)
+            pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(wp), 210, 118, True)
             self.preview.set_from_pixbuf(pix)
         except Exception:
             self.preview.set_from_icon_name('image-missing', Gtk.IconSize.DIALOG)
@@ -273,19 +286,25 @@ class SlideshowUI(Gtk.Window):
             nxt = next_sequential(self.dirpath)
             if nxt is not None:
                 try:
-                    pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(nxt), 140, 79, True)
+                    pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(nxt), 210, 118, True)
                     self.next_img.set_from_pixbuf(pix)
-                    self.next_lbl.set_markup(
-                        f'<b>Próxima:</b> {GLib.markup_escape_text(nxt.name)}')
+                    self.next_img.set_visible(True)
+                    self.next_ph.set_visible(False)
+                    self.next_lbl.set_markup(f'<b>{GLib.markup_escape_text(nxt.name)}</b>')
+                    self.next_lbl.set_visible(True)
+                    return
                 except Exception:
-                    self.next_img.set_from_icon_name('image-missing', Gtk.IconSize.DIALOG)
-                    self.next_lbl.set_text('Próxima: (não consegui prever)')
+                    pass
+        # shuffle (ou sem previsão): placeholder honesto
+        self.next_img.set_visible(False)
+        self.next_ph.set_visible(True)
+        self.next_lbl.set_visible(False)
 
     def apply_mode_visibility(self):
-        self.next_box.set_visible(self.mode == 'sequential')
         self.btn_now.set_label(
             'Próximo wallpaper ➜' if self.mode == 'sequential'
             else 'Sortear outro wallpaper 🎲')
+        self.update_previews()
 
     # ---------- callbacks ----------
 
