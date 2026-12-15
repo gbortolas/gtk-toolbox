@@ -22,6 +22,9 @@ install -m 0644 "$HERE/data/icons/wallpaper-slideshow.svg" \
         "$PKG/usr/share/icons/hicolor/scalable/apps/wallpaper-slideshow.svg"
 install -m 0644 "$HERE/systemd/wallpaper-slideshow.service" "$PKG/lib/systemd/user/"
 install -m 0644 "$HERE/systemd/wallpaper-slideshow.timer"   "$PKG/lib/systemd/user/"
+# no .deb o binário vai pra /usr/bin, não pra ~/.local/bin
+sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/wallpaper-slideshow|' \
+    "$PKG/lib/systemd/user/wallpaper-slideshow.service"
 
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: wallpaper-slideshow
