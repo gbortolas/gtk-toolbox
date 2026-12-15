@@ -11,6 +11,15 @@ Objetivo: instalar, manter e empacotar apps de usuário sem depender de arquivos
 
 ## Instalação
 
+### Uma linha (recomendado)
+
+```bash
+git clone https://github.com/gbortolas/gtk-toolbox.git
+cd gtk-toolbox
+./install.sh          # builda o .deb se preciso, pede sudo e instala
+./install.sh --user   # ou instala em ~/.local, sem sudo
+```
+
 ### Usuário (qualquer distro com Python 3 + GTK3)
 
 ```bash
