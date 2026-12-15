@@ -3,6 +3,7 @@
 # Zero código dentro do gnome-shell: só lê/escreve config, timer systemd e gsettings.
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -12,12 +13,26 @@ from gi.repository import Gtk, GdkPixbuf, GLib  # noqa: E402
 
 HOME = Path.home()
 CONFIG_FILE = HOME / '.config/wallpaper-slideshow/config'
-TIMER_FILE = HOME / '.config/systemd/user/wallpaper-slideshow.timer'
+USER_TIMER = HOME / '.config/systemd/user/wallpaper-slideshow.timer'
+SYSTEM_TIMER = Path('/lib/systemd/user/wallpaper-slideshow.timer')
 TIMER_UNIT = 'wallpaper-slideshow.timer'
 SCRIPT = HOME / '.local/bin/wallpaper-slideshow'
 IMG_EXTS = {'.jpg', '.jpeg', '.png', '.webp'}
 PRESETS = [(15, '15 minutos'), (30, '30 minutos'), (60, '1 hora'),
            (120, '2 horas'), (360, '6 horas'), (720, '12 horas')]
+
+TIMER_TEMPLATE = """[Unit]
+Description=Dispara o wallpaper-slideshow periodicamente
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30min
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
 
 
 def run(*args):
@@ -42,17 +57,34 @@ def write_config(dirpath):
     CONFIG_FILE.write_text(f'WALLPAPER_DIR="{dirpath}"\n')
 
 
+def ensure_timer_file():
+    """Garante um timer em ~/.config/systemd/user (override do usuário).
+
+    Instalação .deb põe a unit em /lib/systemd/user; nesse caso semeamos o
+    override a partir dela (systemd prefere ~/.config sobre /lib). Se não
+    existir em lugar nenhum, escreemos o template padrão.
+    """
+    if USER_TIMER.exists():
+        return USER_TIMER
+    USER_TIMER.parent.mkdir(parents=True, exist_ok=True)
+    if SYSTEM_TIMER.exists():
+        shutil.copy(SYSTEM_TIMER, USER_TIMER)
+    else:
+        USER_TIMER.write_text(TIMER_TEMPLATE)
+    run('systemctl', '--user', 'daemon-reload')
+    return USER_TIMER
+
+
 def read_interval_min():
-    if TIMER_FILE.exists():
-        m = re.search(r'^OnUnitActiveSec=(\d+)min', TIMER_FILE.read_text(), re.M)
-        if m:
-            return int(m.group(1))
-    return 30
+    path = ensure_timer_file()
+    m = re.search(r'^OnUnitActiveSec=(\d+)min', path.read_text(), re.M)
+    return int(m.group(1)) if m else 30
 
 
 def write_interval_min(minutes):
-    txt = TIMER_FILE.read_text()
-    TIMER_FILE.write_text(
+    path = ensure_timer_file()
+    txt = path.read_text()
+    path.write_text(
         re.sub(r'^OnUnitActiveSec=.*$', f'OnUnitActiveSec={minutes}min', txt, flags=re.M))
     run('systemctl', '--user', 'daemon-reload')
 
