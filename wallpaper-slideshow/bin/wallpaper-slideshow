@@ -42,6 +42,7 @@ MODES = ('shuffle', 'sequential')
 
 TIMER_UNIT = 'wallpaper-slideshow.timer'
 SERVICE_UNIT = 'wallpaper-slideshow.service'
+SERVICE_EXEC = '/usr/bin/wallpaper-slideshow apply'
 SCHEMA = 'org.gnome.desktop.background'
 
 LEGACY_BINS = ('wallpaper-slideshow', 'wallpaper-slideshow-ui')
@@ -432,9 +433,11 @@ def plan_migration():
     svc = user_unit_dir() / SERVICE_UNIT
     if svc.exists():
         try:
-            if '.local/bin' in svc.read_text():
+            # só a do pacote (/usr/bin … apply) fica; qualquer override
+            # legado (~/.local/bin, caminho do repo…) sai — a do /lib assume
+            if f'ExecStart={SERVICE_EXEC}' not in svc.read_text():
                 steps.append({'key': 'service-unit',
-                              'detail': f'{svc} aponta pra ~/.local/bin → remove (a do pacote assume)'})
+                              'detail': f'{svc} é override legado → remove (a do pacote assume)'})
         except OSError:
             pass
     for name in LEGACY_BINS:

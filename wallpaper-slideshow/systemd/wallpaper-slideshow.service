@@ -3,4 +3,4 @@ Description=Troca o wallpaper do GNOME por uma imagem aleatoria de ~/Pictures/wa
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/wallpaper-slideshow
+ExecStart=/usr/bin/wallpaper-slideshow apply

@@ -504,6 +504,26 @@ class CliIntegrationTests(unittest.TestCase):
         # idempotente: nada a migrar de novo
         self.assertEqual(wp.plan_migration(), [])
 
+    def test_migrate_removes_stale_service_unit(self):
+        # service unit do usuário cujo ExecStart não é a do pacote
+        # (override legado: ~/.local/bin, caminho do repo…) → sai
+        svc = self.timer_file.parent / 'wallpaper-slideshow.service'
+        svc.write_text('[Service]\nExecStart=%h/workspaces/repo/bin/wallpaper-slideshow apply\n')
+        rc, out = self.run_cli('migrate', '--dry-run')
+        self.assertEqual(rc, 0)
+        self.assertIn('service-unit', out)
+        self.run_cli('migrate')
+        self.assertFalse(svc.exists())
+
+    def test_migrate_keeps_package_service_unit(self):
+        # a do pacote (/usr/bin … apply) é a que fica
+        svc = self.timer_file.parent / 'wallpaper-slideshow.service'
+        svc.write_text('[Service]\nExecStart=/usr/bin/wallpaper-slideshow apply\n')
+        rc, out = self.run_cli('migrate', '--dry-run')
+        self.assertEqual(rc, 0)
+        self.assertNotIn('service-unit', out)
+        self.assertTrue(svc.exists())
+
     def test_status_auto_migrates_legacy(self):
         (self.cfgdir / 'config').write_text(
             'WALLPAPER_DIR="$HOME/Pictures/wallpapers"\n')
