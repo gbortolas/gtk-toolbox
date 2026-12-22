@@ -42,6 +42,8 @@ wallpaper-slideshow ($VERSION) jammy; urgency=medium
   * Migração 2.x automática: config, estado, service unit legada e
     bins de ~/.local/bin (backup em config/legacy-bin).
   * AppStream metainfo + changelog.
+  * postinst/postrm: systemctl roda como o usuário via setpriv — root
+    falando com o bus de outro usuário toma EPERM no systemd 249.
 
  -- gbortolas <gbortolas@users.noreply.github.com>  $(date -R)
 EOF
@@ -69,6 +71,8 @@ EOF
 # ---- postinst: liga o timer do usuário quando há sessão gráfica ----
 # apt via sudo → SUDO_USER; PackageKit (duplo clique) → sessão ativa do
 # seat0. Headless: silencioso, é 1 comando manual.
+# O systemctl roda COMO O USUÁRIO (setpriv): root apontando pro runtime
+# de outro usuário toma EPERM do bus no systemd 249 (pkexec/dpkg).
 cat > "$PKG/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
@@ -86,11 +90,20 @@ U="$(desktop_user)" || exit 0
 UID_N=$(id -u "$U" 2>/dev/null) || exit 0
 RT="/run/user/$UID_N"
 [ -d "$RT" ] || exit 0
-export XDG_RUNTIME_DIR="$RT"
-export DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus"
-systemctl --user daemon-reload
-systemctl --user enable --now wallpaper-slideshow.timer >/dev/null 2>&1 ||
-  systemctl --user enable wallpaper-slideshow.timer >/dev/null 2>&1 || true
+user_systemctl() {
+  if command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid="$UID_N" --regid="$UID_N" --clear-groups \
+      env XDG_RUNTIME_DIR="$RT" \
+          DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" \
+      systemctl --user "$@"
+  else
+    XDG_RUNTIME_DIR="$RT" DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" \
+      systemctl --user "$@"
+  fi
+}
+user_systemctl daemon-reload
+user_systemctl enable --now wallpaper-slideshow.timer >/dev/null 2>&1 ||
+  user_systemctl enable wallpaper-slideshow.timer >/dev/null 2>&1 || true
 exit 0
 EOF
 chmod 0755 "$PKG/DEBIAN/postinst"
@@ -110,9 +123,18 @@ case "$1" in
     UID_N=$(id -u "$U" 2>/dev/null) || exit 0
     RT="/run/user/$UID_N"
     [ -d "$RT" ] || exit 0
-    export XDG_RUNTIME_DIR="$RT"
-    export DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus"
-    systemctl --user disable --now wallpaper-slideshow.timer >/dev/null 2>&1 || true
+    user_systemctl() {
+      if command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid="$UID_N" --regid="$UID_N" --clear-groups \
+          env XDG_RUNTIME_DIR="$RT" \
+              DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" \
+          systemctl --user "$@"
+      else
+        XDG_RUNTIME_DIR="$RT" DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" \
+          systemctl --user "$@"
+      fi
+    }
+    user_systemctl disable --now wallpaper-slideshow.timer >/dev/null 2>&1 || true
     ;;
 esac
 exit 0
