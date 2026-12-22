@@ -435,12 +435,13 @@ class SlideshowWindow(Adw.ApplicationWindow):
     def set_subtitle(self, text):
         self.window_title.set_subtitle(text)
 
-    def on_thumb_activated(self, fb, position):
-        child = fb.get_child_at_index(position)
-        if child is not None:
-            path = getattr(child, '_wp_path', None)
-            if path:
-                self.apply_image(path)
+    def on_thumb_activated(self, _fb, flowbox_child):
+        # child-activated entrega o FlowBoxChild (o wrapper), não o índice;
+        # o _wp_path mora no nosso Overlay, um degrau abaixo
+        overlay = flowbox_child.get_child()
+        path = getattr(overlay, '_wp_path', None) if overlay else None
+        if path:
+            self.apply_image(path)
 
     # ---------- carregamento de estado ----------
 

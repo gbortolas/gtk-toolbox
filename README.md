@@ -27,7 +27,7 @@ automaticamente quando há sessão gráfica ativa.
 ```bash
 # builds (precisa só de dpkg-deb; appstreamcli valida o metainfo se existir):
 make deb        # gera dist/wallpaper-slideshow_<versão>_all.deb
-make test       # 45 testes unittest + checagem de sintaxe do build
+make test       # 46 testes unittest + checagem de sintaxe do build
 ```
 
 Dependências: `python3`, `python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`,
