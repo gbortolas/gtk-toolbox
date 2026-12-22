@@ -44,6 +44,8 @@ wallpaper-slideshow ($VERSION) jammy; urgency=medium
   * AppStream metainfo + changelog.
   * postinst/postrm: systemctl roda como o usuário via setpriv — root
     falando com o bus de outro usuário toma EPERM no systemd 249.
+  * UI: GSK_RENDERER=cairo por padrão — o renderer GL do GTK 4.6 + DRI3
+    deixa títulos/subtitles e o chip do preview sem desenho.
 
  -- gbortolas <gbortolas@users.noreply.github.com>  $(date -R)
 EOF

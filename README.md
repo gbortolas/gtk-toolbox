@@ -106,3 +106,7 @@ sudo apt remove wallpaper-slideshow   # postrm desliga o timer
 - **`next_elapse` vazio no status**: systemd 249 deixa
   `NextElapseUSecRealtime` vazio logo após o start; o CLI cai no
   `Monotonic` — se vier nulo mesmo assim, o timer não está ativo.
+- **Labels faltando na UI** (títulos de linha, chip do preview): bug do
+  renderer GL do GTK 4.6 com DRI3 — glyph atlas do driver não desenha
+  alguns labels. A UI força `GSK_RENDERER=cairo` por padrão
+  (`setdefault`); stack sadia pode forçar `GSK_RENDERER=gl` no ambiente.

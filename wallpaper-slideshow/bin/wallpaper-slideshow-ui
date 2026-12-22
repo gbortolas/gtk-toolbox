@@ -17,6 +17,13 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+# GTK 4.6 + DRI3 (Pop!_OS 22.04): o renderer GL do GTK deixa alguns
+# labels sem desenho (título/subtitle de ActionRow, chip do preview) —
+# glyph atlas do driver; llvmpipe e o cairo renderizam igual. O cairo é
+# suportado pelo GTK e esta UI é leve. setdefault: stack sadia força
+# GSK_RENDERER=gl no ambiente.
+os.environ.setdefault('GSK_RENDERER', 'cairo')
+
 import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
