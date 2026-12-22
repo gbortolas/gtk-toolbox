@@ -12,6 +12,7 @@ import importlib.util
 import os
 import stat
 import tempfile
+import time
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -24,7 +25,8 @@ try:
     import gi
     gi.require_version('Gtk', '4.0')
     gi.require_version('Adw', '1')
-    from gi.repository import Gtk  # noqa: F401
+    gi.require_version('GdkPixbuf', '2.0')
+    from gi.repository import Gtk, GLib, GdkPixbuf  # noqa: F401
     HAS_GI = True
 except (ValueError, ImportError):
     HAS_GI = False
@@ -113,6 +115,99 @@ class GalleryClickTests(unittest.TestCase):
         self.assertEqual(store, (self.walls / 'c.jpg').as_uri())
         st = self.ui.cli_json(app.cli, 'status')
         self.assertEqual(st['current_name'], 'c.jpg')
+
+
+@unittest.skipUnless(HAS_GI, 'teste de UI precisa de PyGObject (gi)')
+class ThumbCacheTests(unittest.TestCase):
+    """ThumbLoader: frio decodifica e grava cache; quente lê do cache."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        root = Path(self.td.name)
+        self.walls = root / 'walls'
+        self.walls.mkdir()
+        self.cache_dir = root / 'cache'
+        for name in ('x.png', 'y.png'):
+            pix = GdkPixbuf.Pixbuf.new_from_data(
+                bytes(40 * 30 * 3), GdkPixbuf.Colorspace.RGB, False, 8,
+                40, 30, 40 * 3)
+            pix.savev(str(self.walls / name), 'png', [], [])
+        self._saved = dict(os.environ)
+        os.environ['XDG_CACHE_HOME'] = str(root / 'xdgcache')
+        self.wp = load_module('wp_ui_thumbs', UI_PATH)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._saved)
+        self.td.cleanup()
+
+    def _loader(self):
+        ld = self.wp.ThumbLoader((40, 30))
+        ld.cache_dir = self.cache_dir
+        return ld
+
+    @staticmethod
+    def _pump(until, seconds=5.0):
+        ctx = GLib.MainContext.default()
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            while ctx.pending():
+                ctx.iteration(False)
+            if until():
+                return True
+            time.sleep(0.005)
+        return until()
+
+    def test_cold_decodes_and_warms_cache(self):
+        ld = self._loader()
+        got = []
+        for name in ('x.png', 'y.png'):
+            ld.request(str(self.walls / name),
+                       lambda p, n=name: got.append(n))
+        self.assertTrue(self._pump(lambda: len(got) == 2))
+        self.assertEqual(sorted(got), ['x.png', 'y.png'])
+        self.assertEqual(len(list(self.cache_dir.glob('*.raw'))), 2)
+
+    def test_warm_reads_disk_cache_without_redecode(self):
+        ld = self._loader()
+        got = []
+        for name in ('x.png', 'y.png'):
+            ld.request(str(self.walls / name), lambda p: got.append(p))
+        self.assertTrue(self._pump(lambda: len(got) == 2))
+        # as fontes viram lixo com o mtime preservado: a chave do cache
+        # continua valendo, e o único jeito do pixbuf 40x30 voltar é o
+        # cache em disco (lixo nenhum decodifica)
+        for name in ('x.png', 'y.png'):
+            p = self.walls / name
+            st = p.stat()
+            p.write_bytes(b'lixo' * 100)
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        ld2 = self._loader()
+        got2 = []
+        for name in ('x.png', 'y.png'):
+            ld2.request(str(self.walls / name), lambda pix: got2.append(pix))
+        self.assertTrue(self._pump(lambda: len(got2) == 2))
+        self.assertTrue(all(p.get_width() == 40 for p in got2))
+
+    def test_memory_cache_answers_synchronously(self):
+        ld = self._loader()
+        path = str(self.walls / 'x.png')
+        first = []
+        ld.request(path, lambda p: first.append(p))
+        self.assertTrue(self._pump(lambda: len(first) == 1))
+        second = []
+        ld.request(path, lambda p: second.append(p))  # síncrono, sem pump
+        self.assertEqual(len(second), 1)
+        self.assertIs(second[0], first[0])
+
+    def test_sweep_drops_orphans(self):
+        ld = self._loader()
+        for name in ('x.png', 'y.png'):
+            ld.request(str(self.walls / name), lambda p: None)
+        self.assertTrue(self._pump(
+            lambda: len(list(self.cache_dir.glob('*.raw'))) == 2))
+        ld.sweep([str(self.walls / 'x.png')])
+        self.assertEqual(len(list(self.cache_dir.glob('*.raw'))), 1)
 
 
 if __name__ == '__main__':

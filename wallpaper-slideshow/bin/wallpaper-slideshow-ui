@@ -12,8 +12,10 @@ import json
 import os
 import queue
 import shutil
+import struct
 import subprocess
 import threading
+import hashlib
 from datetime import datetime
 from pathlib import Path
 
@@ -140,11 +142,23 @@ def cover_pixbuf(src, w, h):
 
 
 class ThumbLoader:
-    def __init__(self, size, workers=3):
+    """Threads de decode + cache em disco (pixels crus, sem codec).
+
+    Decode no tamanho-alvo direto: a folga de 4× para o crop cover
+    custava ~4× por imagem (1008×600 em vez de 252×150) e o BILINEAR
+    do cover já resolve a nitidez. Cache em disco: a segunda abertura
+    lê ~2 ms por thumb em vez de decodificar; chave = caminho + mtime
+    + tamanho, então wallpaper trocado re-decodifica sozinho.
+    """
+
+    def __init__(self, size, workers=8):
         self.w, self.h = size
         self.q = queue.Queue()
         self.cache = {}
         self.order = []
+        self.cache_dir = (Path(os.environ.get('XDG_CACHE_HOME')
+                               or Path.home() / '.cache')
+                          / 'wallpaper-slideshow' / 'thumbs')
         for _ in range(workers):
             threading.Thread(target=self._run, daemon=True).start()
 
@@ -154,6 +168,39 @@ class ThumbLoader:
             cb(pix)
             return
         self.q.put((path, cb))
+
+    def _key(self, path):
+        try:
+            mtime = os.stat(path).st_mtime_ns
+        except OSError:
+            mtime = 0  # fonte sumiu no meio do caminho: cache não bate
+        return hashlib.sha1(
+            f'{path}|{mtime}|{self.w}x{self.h}'.encode()
+        ).hexdigest()[:24]
+
+    def _disk(self, path):
+        raw = self.cache_dir / (self._key(path) + '.raw')
+        if not raw.exists():
+            return None
+        try:
+            data = raw.read_bytes()
+            rowstride, alpha = struct.unpack('<QB', data[:9])
+            return GdkPixbuf.Pixbuf.new_from_data(
+                data[9:], GdkPixbuf.Colorspace.RGB, bool(alpha), 8,
+                self.w, self.h, rowstride)
+        except Exception:
+            raw.unlink(missing_ok=True)
+            return None
+
+    def _save(self, path, pix):
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            blob = (struct.pack('<QB', pix.get_rowstride(),
+                                int(pix.get_has_alpha()))
+                    + pix.get_pixels())
+            (self.cache_dir / (self._key(path) + '.raw')).write_bytes(blob)
+        except OSError:
+            pass  # cache é melhoria, não requisito
 
     def _remember(self, path, pix):
         if path not in self.cache:
@@ -166,14 +213,32 @@ class ThumbLoader:
         while True:
             path, cb = self.q.get()
             try:
-                # folga de 4× na fonte pro crop cover sair nítido
-                src = GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                    path, self.w * 4, self.h * 4, True)
-                pix = cover_pixbuf(src, self.w, self.h)
+                pix = self._disk(path)
+                if pix is None:
+                    src = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                        path, self.w, self.h, True)
+                    pix = cover_pixbuf(src, self.w, self.h)
+                    self._save(path, pix)
             except Exception:
                 continue  # arquivo sumiu/estranho: segue o baile
             self._remember(path, pix)
             GLib.idle_add(cb, pix)
+
+    def sweep(self, paths):
+        """Limpa do cache os thumbs de wallpapers que saíram da pasta."""
+        keep = set()
+        for path in paths:
+            try:
+                keep.add(self._key(path) + '.raw')
+            except OSError:
+                pass
+        try:
+            entries = list(self.cache_dir.glob('*.raw'))
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name not in keep:
+                entry.unlink(missing_ok=True)
 
 
 CSS = b"""
@@ -255,6 +320,21 @@ class SlideshowWindow(Adw.ApplicationWindow):
         # (size-allocate nem existe neste stack GI — mas map + get_width
         #  método resolvem.)
         self.connect('map', lambda *_: self._refit_paned())
+        # pop-shell redimensiona a janela depois do map, e neste stack GI
+        # nem size-allocate (não conecta) nem notify::width (não dispara,
+        # nem no paned) chegam: um poller de 150ms no get_width() segura
+        # a largura da sidebar e o re-crop do preview na abertura
+        self._last_w = 0
+        GLib.timeout_add(150, self._watch_size)
+
+    def _watch_size(self):
+        w = self.get_width()
+        if w and w != self._last_w:
+            self._last_w = w
+            self._refit_paned()
+            if self._preview_src is not None:
+                self._schedule_crop()
+        return True
 
     # ---------- pop-shell: a sidebar fica colada na direita ----------
 
@@ -503,6 +583,7 @@ class SlideshowWindow(Adw.ApplicationWindow):
 
             self.thumb_loader.request(path, cb)
             self.flow.append(ov)
+        self.thumb_loader.sweep([row['path'] for row in rows])
         self.gallery_stack.set_visible_child_name(
             'grid' if rows else 'empty')
 

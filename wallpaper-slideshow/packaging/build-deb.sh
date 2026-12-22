@@ -46,6 +46,9 @@ wallpaper-slideshow ($VERSION) jammy; urgency=medium
     falando com o bus de outro usuário toma EPERM no systemd 249.
   * UI: GSK_RENDERER=cairo por padrão — o renderer GL do GTK 4.6 + DRI3
     deixa títulos/subtitles e o chip do preview sem desenho.
+  * UI: thumbs 2.5× mais rápidos (8 workers, decode no tamanho-alvo) e
+    cache em disco (~2 ms por thumb na 2ª abertura); poller de 150ms
+    re-ancora a sidebar quando o pop-shell redimensiona a janela.
 
  -- gbortolas <gbortolas@users.noreply.github.com>  $(date -R)
 EOF

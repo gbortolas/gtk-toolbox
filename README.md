@@ -110,3 +110,7 @@ sudo apt remove wallpaper-slideshow   # postrm desliga o timer
   renderer GL do GTK 4.6 com DRI3 — glyph atlas do driver não desenha
   alguns labels. A UI força `GSK_RENDERER=cairo` por padrão
   (`setdefault`); stack sadia pode forçar `GSK_RENDERER=gl` no ambiente.
+- **Sidebar larga na abertura**: o pop-shell redimensiona a janela
+  depois do map, e neste stack GI nem `size-allocate` nem
+  `notify::width` chegam (nem no paned); um poller de 150ms no
+  `get_width()` re-ancora a sidebar e re-crop o preview sozinho.
