@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -347,20 +348,46 @@ def set_timer(enabled):
         systemctl('--user', 'disable', '--now', TIMER_UNIT)
 
 
+DUR_UNITS = {'h': 3600.0, 'min': 60.0, 's': 1.0, 'ms': 1e-3, 'us': 1e-6}
+
+
+def parse_sec_dur(text):
+    """'5h 28min 1.480672s' → 19681.48s (formato de duração do systemctl)."""
+    total, found = 0.0, False
+    for num, unit in re.findall(r'([\d.]+)\s*(h|min|s|ms|us)\b', text):
+        total += float(num) * DUR_UNITS[unit]
+        found = True
+    return total if found else None
+
+
 def timer_next_elapse():
-    """Próxima disparada em ISO-8601, ou None."""
+    """Próxima disparada em ISO-8601, ou None.
+
+    systemd 249 deixa NextElapseUSecRealtime vazio logo após o start do
+    timer; o fallback usa o Monotonic — mesmo relógio do time.monotonic.
+    """
     res = systemctl('--user', 'show', TIMER_UNIT,
                     '-p', 'NextElapseUSecRealtime', '--value')
     raw = res.stdout.strip()
-    if res.returncode != 0 or not raw or raw in ('n/a', '0'):
-        return None
-    try:
-        us = int(raw)
-    except ValueError:
-        return None
-    if us <= 0:
-        return None
-    return datetime.fromtimestamp(us / 1_000_000, tz=timezone.utc).astimezone().isoformat(timespec='seconds')
+    if res.returncode == 0 and raw and raw not in ('n/a', '0'):
+        try:
+            us = int(raw)
+        except ValueError:
+            us = 0
+        if us > 0:
+            return (datetime.fromtimestamp(us / 1_000_000, tz=timezone.utc)
+                    .astimezone().isoformat(timespec='seconds'))
+    res = systemctl('--user', 'show', TIMER_UNIT,
+                    '-p', 'NextElapseUSecMonotonic', '--value')
+    raw = res.stdout.strip()
+    if res.returncode == 0 and raw:
+        secs = parse_sec_dur(raw)
+        if secs is not None:
+            delta = secs - time.monotonic()
+            if 0 < delta < 7 * 86400:
+                return (datetime.fromtimestamp(time.time() + delta)
+                        .astimezone().isoformat(timespec='seconds'))
+    return None
 
 
 # ---------------- status ----------------

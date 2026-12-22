@@ -16,7 +16,9 @@ import os
 import random
 import stat
 import tempfile
+import time
 import unittest
+from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -406,6 +408,32 @@ class CliIntegrationTests(unittest.TestCase):
         self.assertTrue(st['timer']['active'])
         self.assertIsNotNone(st['timer']['next_elapse'])
         self.assertIsNone(st['next'])  # shuffle não prevê
+
+    def _elapse_shim(self, body):
+        write_exec(self.root / 'shims/systemctl',
+                   '#!/bin/sh\ncase "$*" in\n' + body + '\nesac\nexit 0\n')
+
+    def test_next_elapse_from_realtime(self):
+        self._elapse_shim("""  *NextElapseUSecRealtime*) echo 1797500000000000 ;;
+  *NextElapseUSecMonotonic*) echo 999999s ;;""")
+        _, out = self.run_cli('status', '--json')
+        iso = json.loads(out)['timer']['next_elapse']
+        expect = (datetime.fromtimestamp(1797500000, tz=timezone.utc)
+                  .astimezone().isoformat(timespec='seconds'))
+        self.assertEqual(iso, expect)
+
+    def test_next_elapse_monotonic_fallback(self):
+        # systemd 249: Realtime vazio logo após o start → usa Monotonic
+        # (mesmo relógio do time.monotonic; +3723s à frente de agora)
+        self._elapse_shim("""  *NextElapseUSecRealtime*) echo '' ;;
+  *NextElapseUSecMonotonic*) python3 -c 'import time; print(str(int(time.monotonic()) + 3723) + "s")' ;;""")
+        _, out = self.run_cli('status', '--json')
+        iso = json.loads(out)['timer']['next_elapse']
+        self.assertIsNotNone(iso)
+        secs = (datetime.fromisoformat(iso)
+                - datetime.now().astimezone()).total_seconds()
+        self.assertGreater(secs, 3700)
+        self.assertLess(secs, 3746)
 
     def test_status_next_in_sequential(self):
         self.run_cli('set', str(self.walls / 'a.jpg'))

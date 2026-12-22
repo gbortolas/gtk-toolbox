@@ -1,362 +1,745 @@
 #!/usr/bin/python3
-# wallpaper-slideshow-ui — UI GTK3 pra configurar o slideshow de wallpapers.
-# Zero código dentro do gnome-shell: só lê/escreve config, timer systemd e gsettings.
-import re
+# wallpaper-slideshow-ui — a cara do slideshow: GTK4 + libadwaita.
+#
+# Zero lógica própria: toda decisão (escolha, sequência, timer, wallpaper)
+# vive no CLI `wallpaper-slideshow`; a UI só conversa com ele via
+# `status --json`, `list --json` e os comandos de ação.
+#
+# Layout: galeria de thumbnails à esquerda (lazy-load em threads), sidebar
+# com preview grande + preferências à direita. Toasts no lugar de labels de
+# status. i18n pt/en com catálogo embutido.
+import json
+import os
+import queue
 import shutil
 import subprocess
+import threading
+from datetime import datetime
 from pathlib import Path
 
 import gi
-gi.require_version('Gtk', '3.0')
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
 gi.require_version('GdkPixbuf', '2.0')
-from gi.repository import Gtk, GdkPixbuf, GLib  # noqa: E402
+from gi.repository import Adw, Gtk, Gdk, GdkPixbuf, Gio, GLib, Pango  # noqa: E402
 
-HOME = Path.home()
-CONFIG_FILE = HOME / '.config/wallpaper-slideshow/config'
-STATE_FILE = HOME / '.config/wallpaper-slideshow/state'
-USER_TIMER = HOME / '.config/systemd/user/wallpaper-slideshow.timer'
-SYSTEM_TIMER = Path('/lib/systemd/user/wallpaper-slideshow.timer')
-TIMER_UNIT = 'wallpaper-slideshow.timer'
-SCRIPT = HOME / '.local/bin/wallpaper-slideshow'
-IMG_EXTS = {'.jpg', '.jpeg', '.png', '.webp'}
-UNITS = [('segundos', 's'), ('minutos', 'min'), ('horas', 'h')]
-UNIT_SECONDS = {'s': 1, 'min': 60, 'h': 3600}
-MODES = [('Aleatório', 'shuffle'), ('Sequencial', 'sequential')]
+VERSION = '3.0.0'
+APP_ID = 'dev.gbortolas.wallpaper-slideshow'
+THUMB_SIZE = (252, 150)      # 1.5× de 168×100 (mesma proporção, nítido em HiDPI)
+CACHE_CAP = 260              # pixbufs ~150 KB cada → ~40 MB no teto
 
-TIMER_TEMPLATE = """[Unit]
-Description=Dispara o wallpaper-slideshow periodicamente
+# ---------------- i18n (catálogo embutido, en → pt) ----------------
 
-[Timer]
-OnBootSec=2min
-OnUnitActiveSec=30min
-RandomizedDelaySec=3min
-Persistent=true
+LANG = (os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES')
+        or os.environ.get('LANG') or '')
+_PT = LANG.startswith('pt')
 
-[Install]
-WantedBy=timers.target
+_CATALOG = {
+    'images': 'imagens',
+    'next': 'próxima',
+    'switch now': 'Trocar agora',
+    'settings': 'Configuração',
+    'folder': 'Pasta',
+    'change…': 'Alterar…',
+    'switch every': 'Trocar a cada',
+    'seconds': 'segundos',
+    'minutes': 'minutos',
+ 'hours': 'horas',
+    'apply': 'Aplicar',
+    'mode': 'Modo',
+    'random': 'Aleatório',
+    'sequential': 'Sequencial',
+    'automatic switching': 'Troca automática',
+    'applied': 'Aplicado',
+    'slideshow on': 'Slideshow ativado',
+    'slideshow off': 'Slideshow desativado',
+    'folder changed': 'Pasta alterada',
+    'timer active': 'timer ativo',
+    'timer inactive': 'timer inativo',
+    'on desktop': 'no desktop',
+    'reload': 'Recarregar',
+    'migrate from 2.x…': 'Migrar de 2.x…',
+    'about': 'Sobre',
+    'no images': 'Nenhuma imagem',
+    'no images hint': 'A pasta escolhida não tem imagens '
+                      '(.jpg, .jpeg, .png, .webp).',
+    'choose a folder…': 'Escolher pasta…',
+    'choose wallpaper folder': 'Escolher pasta de wallpapers',
+    'cli not found': 'CLI wallpaper-slideshow não encontrado — '
+                     'instale o pacote 3.0.',
+    'wallpaper slideshow for gnome': 'Slideshow de wallpapers para '
+                                     'GNOME/Pop!_OS sem extensão do shell.',
+}
+UNIT_KEYS = ('seconds', 'minutes', 'hours')
+UNIT_SUFFIX = ('s', 'min', 'h')
+
+
+def _(s):
+    return _CATALOG.get(s, s) if _PT else s
+
+
+def mode_label(mode):
+    return _('random') if mode == 'shuffle' else _('sequential')
+
+
+# ---------------- CLI (a única fonte de verdade) ----------------
+
+class CliError(Exception):
+    pass
+
+
+def find_cli():
+    """irmão no mesmo diretório primeiro (dev e /usr/bin), senão PATH.
+
+    O irmão vence o PATH de propósito: numa máquina em migração, um
+    ~/.local/bin/wallpaper-slideshow legado 2.x não pode se na frente.
+    """
+    sibling = Path(__file__).resolve().parent / 'wallpaper-slideshow'
+    if sibling.exists() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    return shutil.which('wallpaper-slideshow')
+
+
+def run_cli(cli, *args):
+    return subprocess.run([cli, *args], capture_output=True, text=True, timeout=20)
+
+
+def cli_json(cli, *args):
+    res = run_cli(cli, *args, '--json')
+    if res.returncode != 0:
+        raise CliError(res.stderr.strip() or f'cli: {res.returncode}')
+    return json.loads(res.stdout)
+
+
+# ---------------- loader de thumbnails (threads + cache) ----------------
+
+def cover_pixbuf(src, w, h):
+    """Escala + corta pelo centro até preencher w×h exato (efeito cover).
+
+    O GTK 4.6 não tem content-fit no Picture, então a proporção do
+    paintable é resolvida aqui: allocation e paintable casam exato.
+    """
+    sw, sh = src.get_width(), src.get_height()
+    if sw <= 0 or sh <= 0 or w <= 0 or h <= 0:
+        return src
+    scale = max(w / sw, h / sh)
+    nw, nh = max(w, int(sw * scale + 0.5)), max(h, int(sh * scale + 0.5))
+    if (nw, nh) != (sw, sh):
+        src = src.scale_simple(nw, nh, GdkPixbuf.InterpType.BILINEAR)
+    x, y = (nw - w) // 2, (nh - h) // 2
+    if (x, y, w, h) == (0, 0, nw, nh):
+        return src
+    return src.new_subpixbuf(x, y, w, h)
+
+
+class ThumbLoader:
+    def __init__(self, size, workers=3):
+        self.w, self.h = size
+        self.q = queue.Queue()
+        self.cache = {}
+        self.order = []
+        for _ in range(workers):
+            threading.Thread(target=self._run, daemon=True).start()
+
+    def request(self, path, cb):
+        pix = self.cache.get(path)
+        if pix is not None:
+            cb(pix)
+            return
+        self.q.put((path, cb))
+
+    def _remember(self, path, pix):
+        if path not in self.cache:
+            self.order.append(path)
+            while len(self.order) > CACHE_CAP:
+                self.cache.pop(self.order.pop(0), None)
+        self.cache[path] = pix
+
+    def _run(self):
+        while True:
+            path, cb = self.q.get()
+            try:
+                # folga de 4× na fonte pro crop cover sair nítido
+                src = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                    path, self.w * 4, self.h * 4, True)
+                pix = cover_pixbuf(src, self.w, self.h)
+            except Exception:
+                continue  # arquivo sumiu/estranho: segue o baile
+            self._remember(path, pix)
+            GLib.idle_add(cb, pix)
+
+
+CSS = b"""
+.preview-card { border-radius: 14px; }
+.thumb-card {
+  border-radius: 10px;
+  background: alpha(currentColor, 0.06);
+}
+.current-badge {
+  background: @accent_bg_color;
+  color: @accent_fg_color;
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 9px;
+  font-weight: 700;
+  margin: 6px;
+}
+.preview-chip {
+  background: alpha(#000000, 0.62);
+  color: #ffffff;
+  border-radius: 999px;
+  padding: 3px 12px;
+  font-size: 11px;
+  font-weight: 600;
+}
 """
 
 
-def run(*args):
-    return subprocess.run(args, capture_output=True, text=True)
+# ---------------- janela ----------------
 
+class SlideshowWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.app = app
+        self.cli = app.cli
+        self.thumb_loader = ThumbLoader(THUMB_SIZE)
+        self.status = {}
+        self.badges = {}        # path -> Gtk.Label
+        self._sync = False      # guarda contra feedback de widgets programáticos
+        self._preview_src = None
+        self._preview_pending = None
 
-# ---------------- config ----------------
+        self.set_default_size(1020, 720)
+        self.set_size_request(680, 520)
+        self.set_title('Wallpaper Slideshow')
 
-def read_config():
-    cfg = {'WALLPAPER_DIR': str(HOME / 'Pictures/wallpapers'),
-           'WALLPAPER_MODE': 'shuffle'}
-    if CONFIG_FILE.exists():
-        for line in CONFIG_FILE.read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith('#') or '=' not in line:
-                continue
-            key, val = line.split('=', 1)
-            val = val.strip().strip('"').strip("'").replace('$HOME', str(HOME))
-            cfg[key.strip()] = val
-    return cfg
+        self._install_css()
+        self._install_actions()
 
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.set_content(root)
 
-def write_config_value(key, value):
-    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    lines = CONFIG_FILE.read_text().splitlines() if CONFIG_FILE.exists() else []
-    out, found = [], False
-    for line in lines:
-        if line.split('=', 1)[0].strip() == key:
-            out.append(f'{key}="{value}"')
-            found = True
-        else:
-            out.append(line)
-    if not found:
-        out.append(f'{key}="{value}"')
-    CONFIG_FILE.write_text('\n'.join(out) + '\n')
+        header = Adw.HeaderBar()
+        self.window_title = Adw.WindowTitle(title='Wallpaper Slideshow',
+                                            subtitle='…')
+        header.set_title_widget(self.window_title)
+        self.header = header
+        menu_btn = Gtk.MenuButton(icon_name='open-menu-symbolic',
+                                  tooltip_text=_('reload') + ' (F5)')
+        menu_btn.set_menu_model(self._menu_model())
+        header.pack_end(menu_btn)
+        root.append(header)
 
+        toasts = Adw.ToastOverlay()
+        root.append(toasts)
+        self.toasts = toasts
 
-# ---------------- timer ----------------
+        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        paned.set_wide_handle(True)
+        paned.set_position(620)
+        toasts.set_child(paned)
 
-def ensure_timer_file():
-    """Garante um timer em ~/.config/systemd/user (override do usuário).
+        paned.set_start_child(self._build_gallery())
+        paned.set_end_child(self._build_sidebar())
+        self.paned = paned
+        # pop-shell redimensiona a janela no map (e o GTK4 X11 adota o
+        # tamanho do WM como default). Em vez de brigar com ele, a sidebar
+        # fica ancorada na direita com largura fixa; a galeria come o resto.
+        # (size-allocate nem existe neste stack GI — mas map + get_width
+        #  método resolvem.)
+        self.connect('map', lambda *_: self._refit_paned())
 
-    Instalação .deb põe a unit em /lib/systemd/user; nesse caso semeamos o
-    override a partir dela (systemd prefere ~/.config sobre /lib).
-    """
-    if USER_TIMER.exists():
-        return USER_TIMER
-    USER_TIMER.parent.mkdir(parents=True, exist_ok=True)
-    if SYSTEM_TIMER.exists():
-        shutil.copy(SYSTEM_TIMER, USER_TIMER)
-    else:
-        USER_TIMER.write_text(TIMER_TEMPLATE)
-    run('systemctl', '--user', 'daemon-reload')
-    return USER_TIMER
+    # ---------- pop-shell: a sidebar fica colada na direita ----------
 
+    def _refit_paned(self):
+        w = self.get_width()
+        if w > 800:
+            self.paned.set_position(w - 420)
 
-def read_interval():
-    """Lê (valor, sufixo systemd) do timer. Sufixos: s, min, h."""
-    path = ensure_timer_file()
-    m = re.search(r'^OnUnitActiveSec=(\d+)\s*(s|min|h)?', path.read_text(), re.M)
-    if not m:
-        return 30, 'min'
-    return int(m.group(1)), (m.group(2) or 's')
+    # ---------- montagem ----------
 
+    def _install_css(self):
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-def write_interval(value, suffix):
-    path = ensure_timer_file()
-    txt = path.read_text()
-    txt = re.sub(r'^OnUnitActiveSec=.*$', f'OnUnitActiveSec={value}{suffix}', txt, flags=re.M)
-    # jitter = 10% do intervalo (intervalos curtos ficam previsíveis)
-    jitter = max(0, (value * UNIT_SECONDS.get(suffix, 60)) // 10)
-    if re.search(r'^RandomizedDelaySec=.*$', txt, re.M):
-        txt = re.sub(r'^RandomizedDelaySec=.*$', f'RandomizedDelaySec={jitter}s', txt, flags=re.M)
-    else:
-        txt = txt.replace('[Timer]', f'[Timer]\nRandomizedDelaySec={jitter}s', 1)
-    path.write_text(txt)
-    run('systemctl', '--user', 'daemon-reload')
-    # daemon-reload não rearma timer ativo: restart aplica o novo intervalo na hora
-    if run('systemctl', '--user', 'is-active', TIMER_UNIT).stdout.strip() == 'active':
-        run('systemctl', '--user', 'restart', TIMER_UNIT)
+    def _menu_model(self):
+        menu = Gio.Menu()
+        sec1 = Gio.Menu()
+        sec1.append(_('reload'), 'win.reload')
+        sec1.append(_('migrate from 2.x…'), 'win.migrate')
+        menu.append_section(None, sec1)
+        sec2 = Gio.Menu()
+        sec2.append(_('about'), 'win.about')
+        menu.append_section(None, sec2)
+        return menu
 
+    def _install_actions(self):
+        group = Gio.SimpleActionGroup()
+        reload_a = Gio.SimpleAction.new('reload', None)
+        reload_a.connect('activate', lambda *_: self.reload_all())
+        group.add_action(reload_a)
+        migrate_a = Gio.SimpleAction.new('migrate', None)
+        migrate_a.connect('activate', lambda *_: self.run_migrate())
+        group.add_action(migrate_a)
+        about_a = Gio.SimpleAction.new('about', None)
+        about_a.connect('activate', lambda *_: self.show_about())
+        group.add_action(about_a)
+        self.insert_action_group('win', group)
+        self.app.set_accels_for_action('win.reload', ['F5', '<Primary>r'])
 
-def timer_enabled():
-    return run('systemctl', '--user', 'is-enabled', TIMER_UNIT).stdout.strip() == 'enabled'
+    def _build_gallery(self):
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        col.set_hexpand(True)
 
+        top = Gtk.Box(spacing=8)
+        top.set_margin_start(16)
+        top.set_margin_end(12)
+        top.set_margin_top(12)
+        top.set_margin_bottom(8)
+        self.count_lbl = Gtk.Label(xalign=0)
+        self.count_lbl.add_css_class('heading')
+        self.count_lbl.set_hexpand(True)
+        self.next_chip = Gtk.Label(xalign=0)
+        self.next_chip.add_css_class('dim-label')
+        self.next_chip.set_ellipsize(Pango.EllipsizeMode.END)
+        self.next_chip.set_visible(False)
+        btn_now = Gtk.Button(label=_('switch now'))
+        btn_now.add_css_class('suggested-action')
+        btn_now.set_icon_name('media-skip-forward-symbolic')
+        btn_now.connect('clicked', lambda *_: self.apply_now())
+        top.append(self.count_lbl)
+        top.append(self.next_chip)
+        top.append(btn_now)
+        col.append(top)
 
-def set_timer(enabled):
-    if enabled:
-        run('systemctl', '--user', 'enable', '--now', TIMER_UNIT)
-    else:
-        run('systemctl', '--user', 'disable', '--now', TIMER_UNIT)
+        self.gallery_stack = Gtk.Stack()
+        self.gallery_stack.set_vexpand(True)
+        self.gallery_stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
 
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.flow = Gtk.FlowBox()
+        self.flow.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.flow.set_homogeneous(True)
+        self.flow.set_max_children_per_line(12)
+        self.flow.set_min_children_per_line(2)
+        self.flow.set_row_spacing(12)
+        self.flow.set_column_spacing(12)
+        self.flow.set_margin_start(16)
+        self.flow.set_margin_end(12)
+        self.flow.set_margin_bottom(14)
+        self.flow.connect('child-activated', self.on_thumb_activated)
+        scroll.set_child(self.flow)
+        self.gallery_stack.add_named(scroll, 'grid')
 
-# ---------------- imagens / wallpaper ----------------
+        empty = Adw.StatusPage()
+        empty.set_icon_name('folder-symbolic')
+        empty.set_title(_('no images'))
+        empty.set_description(_('no images hint'))
+        btn = Gtk.Button(label=_('choose a folder…'))
+        btn.connect('clicked', lambda *_: self.choose_folder())
+        empty.set_child(btn)
+        self.gallery_stack.add_named(empty, 'empty')
+        col.append(self.gallery_stack)
+        return col
 
-def current_wallpaper():
-    out = run('gsettings', 'get', 'org.gnome.desktop.background',
-              'picture-uri').stdout.strip().strip("'\"")
-    m = re.match(r'file://(.+)', out)
-    return Path(m.group(1)) if m else None
+    def _build_sidebar(self):
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_size_request(360, -1)
 
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
 
-def sorted_images(dirpath):
-    try:
-        return sorted((p for p in Path(dirpath).iterdir()
-                       if p.is_file() and p.suffix.lower() in IMG_EXTS),
-                      key=lambda p: p.name)
-    except OSError:
-        return []
+        # preview grande do wallpaper atual
+        ov = Gtk.Overlay()
+        ov.set_margin_start(14)
+        ov.set_margin_end(14)
+        ov.set_margin_top(14)
+        self.preview_pic = Gtk.Picture()
+        self.preview_pic.add_css_class('preview-card')
+        self.preview_pic.set_size_request(-1, 190)
+        # o cover é resolvido no crop (GTK 4.6 não tem content-fit);
+        # ao redimensionar a sidebar, recorta de novo (com debounce)
+        self.preview_pic.connect('notify::width', lambda *_: self._schedule_crop())
+        self.preview_pic.connect('notify::height', lambda *_: self._schedule_crop())
+        ov.set_child(self.preview_pic)
+        self.chip = Gtk.Label()
+        self.chip.add_css_class('preview-chip')
+        self.chip.set_halign(Gtk.Align.START)
+        self.chip.set_valign(Gtk.Align.END)
+        self.chip.set_margin_start(10)
+        self.chip.set_margin_bottom(10)
+        self.chip.set_ellipsize(Pango.EllipsizeMode.END)
+        self.chip.set_max_width_chars(28)
+        ov.add_overlay(self.chip)
+        box.append(ov)
 
-
-def next_sequential(dirpath):
-    """Próxima imagem no modo sequencial (ordem alfabética, com volta)."""
-    imgs = sorted_images(dirpath)
-    if not imgs:
-        return None
-    if STATE_FILE.exists():
-        last = Path(STATE_FILE.read_text().strip()).name
-        for i, p in enumerate(imgs):
-            if p.name == last:
-                return imgs[(i + 1) % len(imgs)]
-    return imgs[0]
-
-
-# ---------------- UI ----------------
-
-class SlideshowUI(Gtk.Window):
-    def __init__(self):
-        super().__init__(title='Wallpaper Slideshow')
-        self.set_default_size(460, -1)
-        self.connect('destroy', Gtk.main_quit)
-
-        grid = Gtk.Grid(row_spacing=10, column_spacing=10,
-                        margin_top=14, margin_bottom=14,
-                        margin_start=14, margin_end=14)
-        self.add(grid)
-
-        # previews lado a lado: atual e próxima
-        previews = Gtk.Box(spacing=10)
-
-        cur_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        cur_box.pack_start(Gtk.Label(label='Atual'), False, False, 0)
-        cur_frame = Gtk.Frame()
-        self.preview = Gtk.Image()
-        cur_frame.add(self.preview)
-        cur_box.pack_start(cur_frame, True, True, 0)
-
-        nxt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        nxt_box.pack_start(Gtk.Label(label='Próxima'), False, False, 0)
-        self.next_frame = Gtk.Frame()
-        nxt_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.next_img = Gtk.Image()
-        self.next_ph = Gtk.Label(label='🎲 sorteado\na cada troca')
-        self.next_lbl = Gtk.Label(label='')
-        self.next_lbl.set_line_wrap(True)
-        nxt_inner.pack_start(self.next_img, True, True, 0)
-        nxt_inner.pack_start(self.next_ph, True, True, 0)
-        nxt_inner.pack_start(self.next_lbl, False, False, 0)
-        self.next_frame.add(nxt_inner)
-        nxt_box.pack_start(self.next_frame, True, True, 0)
-
-        previews.pack_start(cur_box, True, True, 0)
-        previews.pack_start(nxt_box, True, True, 0)
-        grid.attach(previews, 0, 0, 2, 1)
+        group = Adw.PreferencesGroup(title=_('settings'))
+        group.set_margin_top(8)
 
         # pasta
-        grid.attach(Gtk.Label(label='Pasta:', xalign=0), 0, 1, 1, 1)
-        self.folder_lbl = Gtk.Label(xalign=0)
-        self.folder_lbl.set_ellipsize(3)
-        grid.attach(self.folder_lbl, 1, 1, 1, 1)
-        self.count_lbl = Gtk.Label(label='', xalign=0)
-        grid.attach(self.count_lbl, 0, 2, 1, 1)
-        btn_folder = Gtk.Button(label='Escolher pasta…')
-        btn_folder.connect('clicked', self.on_folder)
-        grid.attach(btn_folder, 1, 2, 1, 1)
+        self.folder_row = Adw.ActionRow(title=_('folder'))
+        btn_folder = Gtk.Button(label=_('change…'))
+        btn_folder.set_valign(Gtk.Align.CENTER)
+        btn_folder.connect('clicked', lambda *_: self.choose_folder())
+        self.folder_row.add_suffix(btn_folder)
+        self.folder_row.set_activatable_widget(btn_folder)
+        group.add(self.folder_row)
 
-        # intervalo: um valor + uma unidade
-        grid.attach(Gtk.Label(label='Trocar a cada:', xalign=0), 0, 3, 1, 1)
-        box_iv = Gtk.Box(spacing=6)
+        # intervalo
+        iv_row = Adw.ActionRow(title=_('switch every'))
+        iv_box = Gtk.Box(spacing=6)
+        iv_box.set_valign(Gtk.Align.CENTER)
         self.spin = Gtk.SpinButton.new_with_range(1, 9999, 1)
-        box_iv.pack_start(self.spin, False, False, 0)
-        self.unit_combo = Gtk.ComboBoxText()
-        for name, _suffix in UNITS:
-            self.unit_combo.append_text(name)
-        box_iv.pack_start(self.unit_combo, False, False, 0)
-        btn_apply = Gtk.Button(label='Aplicar')
-        btn_apply.connect('clicked', self.on_apply_interval)
-        box_iv.pack_start(btn_apply, False, False, 0)
-        grid.attach(box_iv, 1, 3, 1, 1)
+        self.spin.set_numeric(True)
+        self.spin.set_max_width_chars(4)
+        units = Gtk.StringList.new([_(u) for u in UNIT_KEYS])
+        self.unit_drop = Gtk.DropDown.new(units, None)
+        btn_apply = Gtk.Button(label=_('apply'))
+        btn_apply.connect('clicked', lambda *_: self.apply_interval())
+        iv_box.append(self.spin)
+        iv_box.append(self.unit_drop)
+        iv_box.append(btn_apply)
+        iv_row.add_suffix(iv_box)
+        iv_row.set_activatable_widget(self.spin)
+        group.add(iv_row)
 
         # modo
-        grid.attach(Gtk.Label(label='Modo:', xalign=0), 0, 4, 1, 1)
-        self.mode_combo = Gtk.ComboBoxText()
-        for name, _value in MODES:
-            self.mode_combo.append_text(name)
-        self.mode_combo.connect('changed', self.on_mode)
-        grid.attach(self.mode_combo, 1, 4, 1, 1)
-
-        # ação imediata (no modo sequencial = próxima)
-        self.btn_now = Gtk.Button(label='Próximo wallpaper ➜')
-        self.btn_now.connect('clicked', self.on_change_now)
-        grid.attach(self.btn_now, 0, 5, 2, 1)
+        self.mode_row = Adw.ComboRow(title=_('mode'))
+        self.mode_row.set_model(Gtk.StringList.new([_('random'), _('sequential')]))
+        self.mode_row.connect('notify::selected', self.on_mode_changed)
+        group.add(self.mode_row)
 
         # liga/desliga
-        self.switch = Gtk.Switch(halign=Gtk.Align.START)
-        self.switch.connect('state-set', self.on_toggle)
-        grid.attach(Gtk.Label(label='Ativo (troca automática):', xalign=0), 0, 6, 1, 1)
-        grid.attach(self.switch, 1, 6, 1, 1)
+        self.active_row = Adw.ActionRow(title=_('automatic switching'))
+        self.active_row.set_subtitle('…')
+        self.sw = Gtk.Switch()
+        self.sw.set_valign(Gtk.Align.CENTER)
+        self.sw.connect('notify::active', self.on_toggle)
+        self.active_row.add_suffix(self.sw)
+        self.active_row.set_activatable_widget(self.sw)
+        group.add(self.active_row)
 
-        # status
-        self.status = Gtk.Label(label='', xalign=0)
-        self.status.set_line_wrap(True)
-        grid.attach(self.status, 0, 7, 2, 1)
+        box.append(group)
+        scroll.set_child(box)
+        return scroll
 
-        self.refresh()
-        self.show_all()
-        self.apply_mode_visibility()
+    # ---------- helpers de UI ----------
 
-    # ---------- helpers ----------
+    def toast(self, msg):
+        self.toasts.add_toast(Adw.Toast.new(msg))
 
-    def set_status(self, msg, ok=True):
-        color = '#2e7d32' if ok else '#c62828'
-        self.status.set_markup(
-            f'<span foreground="{color}">{GLib.markup_escape_text(msg)}</span>')
+    def set_subtitle(self, text):
+        self.window_title.set_subtitle(text)
 
-    def refresh(self):
-        cfg = read_config()
-        self.dirpath = cfg['WALLPAPER_DIR']
-        self.mode = cfg['WALLPAPER_MODE']
-        self.folder_lbl.set_text(self.dirpath)
-        self.count_lbl.set_text(f'{len(sorted_images(self.dirpath))} imagens')
-        value, suffix = read_interval()
-        idx = next((i for i, (_n, s) in enumerate(UNITS) if s == suffix), 1)
-        self.spin.set_value(value)
-        self.unit_combo.set_active(idx)
-        mode_idx = next((i for i, (_n, v) in enumerate(MODES) if v == self.mode), 0)
-        self.mode_combo.set_active(mode_idx)
-        self.switch.set_active(timer_enabled())
-        self.update_previews()
+    def on_thumb_activated(self, fb, position):
+        child = fb.get_child_at_index(position)
+        if child is not None:
+            path = getattr(child, '_wp_path', None)
+            if path:
+                self.apply_image(path)
 
-    def update_previews(self):
-        wp = current_wallpaper()
+    # ---------- carregamento de estado ----------
+
+    def reload_all(self):
+        """Recarrega tudo: pasta pode ter mudado (galeria inteira)."""
         try:
-            pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(wp), 210, 118, True)
-            self.preview.set_from_pixbuf(pix)
-        except Exception:
-            self.preview.set_from_icon_name('image-missing', Gtk.IconSize.DIALOG)
-        if self.mode == 'sequential':
-            nxt = next_sequential(self.dirpath)
-            if nxt is not None:
+            rows = cli_json(self.cli, 'list')
+            self.status = cli_json(self.cli, 'status')
+        except (CliError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.toast(str(exc))
+            return
+        self._rebuild_gallery(rows)
+        self._apply_status()
+
+    def reload_status(self):
+        """Recarga leve: preview, badges, labels (galeria intacta)."""
+        try:
+            self.status = cli_json(self.cli, 'status')
+        except (CliError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.toast(str(exc))
+            return
+        self._apply_status()
+
+    def _rebuild_gallery(self, rows):
+        while (child := self.flow.get_child_at_index(0)) is not None:
+            self.flow.remove(child)
+        self.badges.clear()
+        for row in rows:
+            path = row['path']
+            ov = Gtk.Overlay()
+            ov._wp_path = path
+            pic = Gtk.Picture()
+            pic._wp_path = path
+            pic.add_css_class('thumb-card')
+            pic.set_size_request(168, 100)
+            pic.set_tooltip_text(path)
+            ov.set_child(pic)
+            badge = Gtk.Label(label=f'● {_("on desktop")}')
+            badge.add_css_class('current-badge')
+            badge.set_halign(Gtk.Align.END)
+            badge.set_valign(Gtk.Align.START)
+            badge.set_visible(bool(row.get('is_current')))
+            ov.add_overlay(badge)
+            self.badges[path] = badge
+
+            def cb(pix, pic=pic, path=path):
+                if pic._wp_path != path:
+                    return  # thumb obsoleta (pasta trocou no meio do load)
+                # o override do PyGObject esconde a interface GdkPaintable
+                # do Pixbuf; Texture.new_for_pixbuf compartilha os pixels
+                pic.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
+
+            self.thumb_loader.request(path, cb)
+            self.flow.append(ov)
+        self.gallery_stack.set_visible_child_name(
+            'grid' if rows else 'empty')
+
+    def _apply_status(self):
+        st = self.status
+        self._sync = True
+        try:
+            # subtítulo + contagem
+            st_dir = st.get('dir', '')
+            self.folder_row.set_subtitle(st_dir)
+            self.set_subtitle(
+                f'{st["image_count"]} {_("images")} · {mode_label(st["mode"])}')
+            self.count_lbl.set_label(f'{st["image_count"]} {_("images")}')
+
+            # preview atual
+            cur = st.get('current')
+            self.chip.set_visible(bool(cur))
+            if cur:
+                self.chip.set_text(st.get('current_name') or Path(cur).name)
+                self._load_preview(cur)
+            else:
+                self._preview_src = None
+                self.preview_pic.set_paintable(None)
+
+            # badge "no desktop" na galeria
+            for path, badge in self.badges.items():
+                badge.set_visible(bool(cur) and path == cur)
+
+            # próxima (só no sequencial)
+            nxt = st.get('next')
+            self.next_chip.set_visible(bool(nxt))
+            if nxt:
+                self.next_chip.set_text(f'{_("next")}: {Path(nxt).name}')
+
+            # intervalo
+            iv = st.get('interval', {})
+            suffix = iv.get('unit', 'min')
+            self.spin.set_value(iv.get('value', 30))
+            if suffix in UNIT_SUFFIX:
+                self.unit_drop.set_selected(UNIT_SUFFIX.index(suffix))
+
+            # modo
+            mode = st.get('mode', 'shuffle')
+            self.mode_row.set_selected(0 if mode == 'shuffle' else 1)
+
+            # timer
+            tm = st.get('timer', {})
+            self.sw.set_active(bool(tm.get('enabled')))
+            sub = _('timer active') if tm.get('active') else _('timer inactive')
+            elapse = tm.get('next_elapse')
+            if elapse:
                 try:
-                    pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(nxt), 210, 118, True)
-                    self.next_img.set_from_pixbuf(pix)
-                    self.next_img.set_visible(True)
-                    self.next_ph.set_visible(False)
-                    self.next_lbl.set_markup(f'<b>{GLib.markup_escape_text(nxt.name)}</b>')
-                    self.next_lbl.set_visible(True)
-                    return
-                except Exception:
+                    hhmm = datetime.fromisoformat(elapse).astimezone().strftime('%H:%M')
+                    sub += f' · {hhmm}'
+                except ValueError:
                     pass
-        # shuffle (ou sem previsão): placeholder honesto
-        self.next_img.set_visible(False)
-        self.next_ph.set_visible(True)
-        self.next_lbl.set_visible(False)
+            self.active_row.set_subtitle(sub)
+        finally:
+            self._sync = False
+        # o crop do preview depende da largura alocada do widget; ao
+        # redimensionar a janela (pop-shell!), recorta de novo
+        self._refit_paned()
+        if self._preview_src is not None:
+            self._schedule_crop()
 
-    def apply_mode_visibility(self):
-        self.btn_now.set_label(
-            'Próximo wallpaper ➜' if self.mode == 'sequential'
-            else 'Sortear outro wallpaper 🎲')
-        self.update_previews()
+    def _load_preview(self, path):
+        """Fonte em memória (thread) + crop cover na proporção do widget."""
+        pic = self.preview_pic
+        key = str(path)
+        self._preview_path = key
+        self._preview_src = None
+        pic._wp_path = key
 
-    # ---------- callbacks ----------
+        def worker():
+            try:
+                src = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 1600, 1000, True)
+            except Exception:
+                return
+            GLib.idle_add(self._preview_ready, key, src)
 
-    def on_folder(self, _btn):
-        dlg = Gtk.FileChooserDialog(title='Escolher pasta de wallpapers',
-                                    action=Gtk.FileChooserAction.SELECT_FOLDER)
-        dlg.add_buttons('Cancelar', Gtk.ResponseType.CANCEL,
-                        'Abrir', Gtk.ResponseType.OK)
-        if Path(self.dirpath).is_dir():
-            dlg.set_current_folder(self.dirpath)
-        if dlg.run() == Gtk.ResponseType.OK:
-            chosen = dlg.get_filename()
-            write_config_value('WALLPAPER_DIR', chosen)
-            self.set_status(f'Pasta alterada para {chosen}')
-            self.refresh()
-            self.apply_mode_visibility()
-        dlg.destroy()
+        threading.Thread(target=worker, daemon=True).start()
 
-    def on_mode(self, combo):
-        if combo.get_active() < 0:
-            return
-        self.mode = MODES[combo.get_active()][1]
-        write_config_value('WALLPAPER_MODE', self.mode)
-        self.set_status(f'Modo {MODES[combo.get_active()][0].lower()}')
-        self.update_previews()
-        self.apply_mode_visibility()
-
-    def on_apply_interval(self, _btn):
-        value = int(self.spin.get_value())
-        name, suffix = UNITS[self.unit_combo.get_active()]
-        try:
-            write_interval(value, suffix)
-        except OSError as exc:
-            self.set_status(f'Erro ao gravar timer: {exc}', ok=False)
-            return
-        self.set_status(f'Intervalo aplicado: a cada {value} {name} (já valendo)')
-
-    def on_toggle(self, _switch, state):
-        set_timer(state)
-        self.set_status('Slideshow ativado' if state else 'Slideshow desativado')
+    def _preview_ready(self, key, src):
+        if getattr(self.preview_pic, '_wp_path', None) != key:
+            return False
+        self._preview_src = src
+        self._do_preview_crop()
         return False
 
-    def on_change_now(self, _btn):
-        res = run(str(SCRIPT))
-        if res.returncode == 0:
-            pick = res.stdout.strip().split(': ', 1)[-1]
-            self.set_status(f'Trocado: {Path(pick).name}')
-            self.update_previews()
-        else:
-            self.set_status(res.stderr.strip() or 'Falha ao trocar', ok=False)
+    def _schedule_crop(self):
+        if self._preview_pending:
+            GLib.source_remove(self._preview_pending)
+        self._preview_pending = GLib.timeout_add(120, self._do_preview_crop)
+
+    def _do_preview_crop(self):
+        self._preview_pending = None
+        pic = self.preview_pic
+        src = self._preview_src
+        w = pic.get_width() * pic.get_scale_factor()
+        h = pic.get_height() * pic.get_scale_factor()
+        if src is not None and w > 4 and h > 4:
+            pic.set_paintable(Gdk.Texture.new_for_pixbuf(cover_pixbuf(src, w, h)))
+        return False
+
+    # ---------- ações ----------
+
+    def _cli_action(self, fn):
+        """fn() roda o CLI e devolve a mensagem de sucesso.
+
+        Erro (CLI, disco, subprocess) vira toast e retorna None — assim a
+        mensagem é montada DEPOIS da ação, com o resultado de verdade.
+        """
+        try:
+            msg = fn()
+        except (CliError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.toast(str(exc))
+            return None
+        self.toast(msg)
+        return msg
+
+    def apply_now(self):
+        def do():
+            data = cli_json(self.cli, 'apply')
+            return f'{_("applied")}: {data.get("name", "")}'
+        if self._cli_action(do) is not None:
+            self.reload_status()
+
+    def apply_image(self, path):
+        def do():
+            data = cli_json(self.cli, 'set', path)
+            return f'{_("applied")}: {data.get("name", Path(path).name)}'
+        if self._cli_action(do) is not None:
+            self.reload_status()
+
+    def apply_interval(self):
+        value = int(self.spin.get_value())
+        unit = UNIT_SUFFIX[self.unit_drop.get_selected()]
+
+        def do():
+            res = run_cli(self.cli, 'set-interval', str(value), unit)
+            if res.returncode != 0:
+                raise CliError(res.stderr.strip() or 'set-interval falhou')
+            return f'{_("switch every")} {value} {_(UNIT_KEYS[UNIT_SUFFIX.index(unit)])}'
+        if self._cli_action(do) is not None:
+            self.reload_status()
+
+    def on_mode_changed(self, _row, _param):
+        if self._sync:
+            return
+        mode = 'shuffle' if self.mode_row.get_selected() == 0 else 'sequential'
+
+        def do():
+            res = run_cli(self.cli, 'set-mode', mode)
+            if res.returncode != 0:
+                raise CliError(res.stderr.strip() or 'set-mode falhou')
+            return f'{_("mode")}: {mode_label(mode)}'
+        if self._cli_action(do) is not None:
+            self.reload_status()
+
+    def on_toggle(self, _sw, _param):
+        if self._sync:
+            return
+        state = self.sw.get_active()
+
+        def do():
+            res = run_cli(self.cli, 'enable' if state else 'disable')
+            if res.returncode != 0:
+                raise CliError(res.stderr.strip() or 'systemctl falhou')
+            return _('slideshow on') if state else _('slideshow off')
+        if self._cli_action(do) is None:
+            self._sync = True
+            self.sw.set_active(not state)
+            self._sync = False
+            self.reload_status()
+
+    def choose_folder(self):
+        current = self.status.get('dir', '')
+        dlg = Gtk.FileChooserNative(
+            title=_('choose wallpaper folder'),
+            action=Gtk.FileChooserAction.SELECT_FOLDER,
+            transient_for=self)
+        if current and Path(current).is_dir():
+            dlg.set_file(Gio.File.new_for_path(current))
+
+        def on_response(d, resp):
+            f = d.get_file() if resp == Gtk.ResponseType.ACCEPT else None
+            d.destroy()
+            if f is None:
+                return
+            path = f.get_path()
+            if not path:
+                return
+
+            def do():
+                res = run_cli(self.cli, 'set-dir', path)
+                if res.returncode != 0:
+                    raise CliError(res.stderr.strip() or 'set-dir falhou')
+                return _('folder changed')
+            if self._cli_action(do) is not None:
+                self.reload_all()
+
+        dlg.connect('response', on_response)
+        dlg.show()
+
+    def run_migrate(self):
+        def do():
+            res = run_cli(self.cli, 'migrate')
+            if res.returncode != 0:
+                raise CliError(res.stderr.strip() or 'migrate falhou')
+            lines = res.stdout.strip().splitlines()
+            return lines[0] if lines else 'migrate ok'
+        if self._cli_action(do) is not None:
+            self.reload_all()
+
+    def show_about(self):
+        dlg = Gtk.AboutDialog(transient_for=self, modal=True)
+        dlg.set_program_name('Wallpaper Slideshow')
+        dlg.set_version(VERSION)
+        dlg.set_comments(_('wallpaper slideshow for gnome'))
+        dlg.set_developers(['gbortolas <gbortolas@users.noreply.github.com>'])
+        dlg.set_license_type(Gtk.License.MIT_X11)
+        dlg.set_logo_icon_name('wallpaper-slideshow')
+        dlg.present()
+
+
+# ---------------- aplicação ----------------
+
+class SlideshowApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.cli = find_cli()
+        self.connect('activate', self.on_activate)
+
+    def on_activate(self, _app):
+        win = SlideshowWindow(self)
+        win.present()
+        if not self.cli:
+            win.toast(_('cli not found'))
+            return
+        win.reload_all()
+
+
+def main():
+    return SlideshowApp().run(None)
 
 
 if __name__ == '__main__':
-    win = SlideshowUI()
-    Gtk.main()
+    raise SystemExit(main())
