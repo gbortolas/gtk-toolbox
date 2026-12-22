@@ -1,58 +1,658 @@
-#!/usr/bin/env bash
-# wallpaper-slideshow — troca o wallpaper do GNOME por imagem de uma pasta.
-# Modos (WALLPAPER_MODE no config): shuffle (padrão) | sequential
-#   shuffle:    sorteia uma imagem aleatória
-#   sequential: aplica a próxima na ordem alfabética (estado em state)
-set -euo pipefail
+#!/usr/bin/python3
+# wallpaper-slideshow — o cérebro do slideshow de wallpapers.
+#
+# Toda a lógica vive aqui: config, estado, escolha de imagem, timer systemd e
+# wallpaper (gsettings). A UI é só uma cara: ela conversa com este CLI via
+# `status --json`, `list --json` e comandos de ação.
+#
+# Subcomandos:
+#   apply [--json]              escolhe (shuffle/sequencial) e aplica agora
+#   set [--json] CAMINHO        aplica uma imagem específica
+#   status [--json]             tudo que a UI precisa, numa chamada
+#   list [--json]               imagens da pasta (nome natural)
+#   set-dir CAMINHO             troca a pasta
+#   set-mode shuffle|sequential troca o modo
+#   set-interval VALOR UNIDADE  reescreve o timer (s|min|h)
+#   enable | disable            liga/desliga o timer do usuário
+#   migrate [--dry-run]         formatos legados 2.x → 3.0
+#   version
+#
+# Stdlib pura (sem gi): roda em qualquer python3, inclusive no systemd.
+import argparse
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
-CONFIG_FILE="${WALLPAPER_SLIDESHOW_CONFIG:-$HOME/.config/wallpaper-slideshow/config}"
-CONF_DIR="$(dirname "$CONFIG_FILE")"
-STATE_FILE="$CONF_DIR/state"
+VERSION = '3.0.0'
+APP_NAME = 'wallpaper-slideshow'
 
-# config do usuário (WALLPAPER_DIR, WALLPAPER_MODE)
-if [[ -f "$CONFIG_FILE" ]]; then
-  # shellcheck disable=SC1090
-  source "$CONFIG_FILE"
-fi
+IMG_EXTS = {'.jpg', '.jpeg', '.png', '.webp'}
+UNITS = ('s', 'min', 'h')
+UNIT_LABEL = {'s': 'segundos', 'min': 'minutos', 'h': 'horas'}
+UNIT_SECONDS = {'s': 1, 'min': 60, 'h': 3600}
+MODES = ('shuffle', 'sequential')
 
-WALLPAPER_DIR="${WALLPAPER_DIR:-$HOME/Pictures/wallpapers}"
-MODE="${WALLPAPER_MODE:-shuffle}"
+TIMER_UNIT = 'wallpaper-slideshow.timer'
+SERVICE_UNIT = 'wallpaper-slideshow.service'
+SCHEMA = 'org.gnome.desktop.background'
 
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+LEGACY_BINS = ('wallpaper-slideshow', 'wallpaper-slideshow-ui')
 
-# lista ordenada, robusta a espaços/quebras no nome
-mapfile -d '' -t imgs < <(
-  find "$WALLPAPER_DIR" -maxdepth 1 -type f \
-    \( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \) \
-    -print0 | sort -z
-)
-(( ${#imgs[@]} > 0 )) || { echo "nenhuma imagem em $WALLPAPER_DIR" >&2; exit 1; }
+TIMER_TEMPLATE = """[Unit]
+Description=Dispara o wallpaper-slideshow periodicamente
 
-n=${#imgs[@]}
-if [[ "$MODE" == "sequential" ]]; then
-  last=""
-  if [[ -f "$STATE_FILE" ]]; then
-    last="$(basename "$(cat "$STATE_FILE" 2>/dev/null)" 2>/dev/null || true)"
-  fi
-  idx=0
-  for i in "${!imgs[@]}"; do
-    if [[ -n "$last" && "$(basename "${imgs[i]}")" == "$last" ]]; then
-      idx=$(( (i + 1) % n ))
-      break
-    fi
-  done
-  pick="${imgs[$idx]}"
-else
-  pick="$(shuf -n 1 -e "${imgs[@]}")"
-fi
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30min
+RandomizedDelaySec=3min
+Persistent=true
 
-mkdir -p "$CONF_DIR"
-printf '%s\n' "$pick" > "$STATE_FILE"
+[Install]
+WantedBy=timers.target
+"""
 
-uri="file://$pick"
-gsettings set org.gnome.desktop.background picture-uri "$uri"
-# espelha no modo escuro também (schema pode não existir em GNOME antigo)
-gsettings set org.gnome.desktop.background picture-uri-dark "$uri" 2>/dev/null || true
+# ---------------- caminhos (testáveis por env) ----------------
 
-echo "wallpaper trocado para: $pick (modo $MODE)"
+def config_dir():
+    """~/.config/wallpaper-slideshow; WALLPAPER_SLIDESHOW_CONFIG_DIR vence (testes)."""
+    env = os.environ.get('WALLPAPER_SLIDESHOW_CONFIG_DIR')
+    return Path(env).expanduser() if env else Path.home() / '.config/wallpaper-slideshow'
+
+
+def user_timer_file():
+    """Override do timer em ~/.config/systemd/user (testes: env próprio)."""
+    env = os.environ.get('WALLPAPER_SLIDESHOW_USER_TIMER')
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / '.config/systemd/user' / TIMER_UNIT
+
+
+def system_timer_file():
+    return Path('/lib/systemd/user') / TIMER_UNIT
+
+
+def user_unit_dir():
+    return user_timer_file().parent
+
+
+def legacy_bin_dir():
+    return Path.home() / '.local/bin'
+
+
+# ---------------- config ----------------
+
+def default_config():
+    return {'version': 1,
+            'dir': str(Path.home() / 'Pictures/wallpapers'),
+            'mode': 'shuffle'}
+
+
+def expand_path(s):
+    """~ e $HOME viram caminho absoluto; o resto é normalizado."""
+    s = str(s).strip()
+    if s.startswith('$HOME'):
+        s = str(Path.home()) + s[len('$HOME'):]
+    return str(Path(s).expanduser())
+
+
+def parse_legacy_config(text):
+    """Parser do formato 2.x (KEY="valor", com $HOME) — só pra migração."""
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, val = line.split('=', 1)
+        out[key.strip()] = val.strip().strip('"').strip("'")
+    return out
+
+
+def load_config():
+    cfg = default_config()
+    f = config_dir() / 'config.json'
+    if f.exists():
+        try:
+            data = json.loads(f.read_text())
+        except (ValueError, OSError):
+            data = {}
+        if data.get('dir'):
+            cfg['dir'] = expand_path(data['dir'])
+        if data.get('mode') in MODES:
+            cfg['mode'] = data['mode']
+        return cfg
+    # Migração automática: formato legado ainda por aqui?
+    legacy_file = config_dir() / 'config'
+    if legacy_file.exists():
+        try:
+            legacy = parse_legacy_config(legacy_file.read_text())
+        except OSError:
+            legacy = {}
+        if legacy.get('WALLPAPER_DIR'):
+            cfg['dir'] = expand_path(legacy['WALLPAPER_DIR'])
+        if legacy.get('WALLPAPER_MODE') in MODES:
+            cfg['mode'] = legacy['WALLPAPER_MODE']
+        save_config(cfg)
+    return cfg
+
+
+def save_config(cfg):
+    d = config_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / 'config.json.tmp'
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + '\n')
+    tmp.replace(d / 'config.json')
+
+
+# ---------------- estado (última imagem aplicada) ----------------
+
+def load_state():
+    f = config_dir() / 'state.json'
+    if f.exists():
+        try:
+            data = json.loads(f.read_text())
+        except (ValueError, OSError):
+            data = {}
+        last = data.get('last')
+        return {'last': expand_path(last) if last else None}
+    legacy_file = config_dir() / 'state'
+    if legacy_file.exists():
+        try:
+            last = legacy_file.read_text().strip()
+        except OSError:
+            last = ''
+        if last:
+            save_state(Path(last))  # migração automática
+            return {'last': last}
+    return {'last': None}
+
+
+def save_state(path):
+    d = config_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    data = {'last': str(path), 'saved_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}
+    tmp = d / 'state.json.tmp'
+    tmp.write_text(json.dumps(data, indent=2) + '\n')
+    tmp.replace(d / 'state.json')
+
+
+# ---------------- imagens ----------------
+
+_NAT_RE = re.compile(r'(\d+)')
+
+
+def nat_key(name):
+    """Ordenação natural: img2 < img10 (e case-insensitive)."""
+    return [int(t) if t.isdigit() else t.lower() for t in _NAT_RE.split(name)]
+
+
+def list_images(dirpath):
+    try:
+        entries = list(Path(dirpath).iterdir())
+    except OSError:
+        return []
+    imgs = [p for p in entries if p.is_file() and p.suffix.lower() in IMG_EXTS]
+    return sorted(imgs, key=lambda p: nat_key(p.name))
+
+
+# ---------------- URI / wallpaper (gsettings) ----------------
+
+def uri_from_path(path):
+    """Percent-encode correto: espaço, acento, #, % …"""
+    return Path(path).expanduser().absolute().as_uri()
+
+
+def path_from_uri(s):
+    """Inverso de uri_from_path; aceita a saída crua do gsettings (com aspas)."""
+    s = str(s).strip().strip('"').strip("'")
+    if not s.startswith('file://'):
+        return None
+    parts = urlsplit(s)
+    p = unquote(parts.path)
+    if parts.netloc and parts.netloc != 'localhost':
+        p = '//' + parts.netloc + p
+    return Path(p) if p else None
+
+
+def gsettings(*args):
+    return subprocess.run(['gsettings', *args], capture_output=True, text=True)
+
+
+def get_current():
+    res = gsettings('get', SCHEMA, 'picture-uri')
+    if res.returncode != 0:
+        return None
+    return path_from_uri(res.stdout)
+
+
+def set_wallpaper(path):
+    uri = uri_from_path(path)
+    gsettings('set', SCHEMA, 'picture-uri', uri)
+    # espelha no modo escuro também (schema antigo pode não ter a chave)
+    gsettings('set', SCHEMA, 'picture-uri-dark', uri)
+
+
+# ---------------- escolha ----------------
+
+def pick_shuffle(images, current=None, rng=None):
+    """Sorteia sem repetir a imagem que está no desktop (se possível)."""
+    if not images:
+        return None
+    rng = rng or random.Random()
+    if current is not None:
+        cur = Path(current).absolute()
+        cands = [p for p in images if p.absolute() != cur]
+        if cands:
+            images = cands
+    return rng.choice(images)
+
+
+def pick_sequential(images, last=None):
+    """Próxima na ordem alfabética natural, com volta. Casa por caminho;
+    se o arquivo sumiu/foi renomeado, cai pro match por nome."""
+    if not images:
+        return None
+    if last:
+        last = Path(last)
+        for i, p in enumerate(images):
+            if p.absolute() == last.absolute():
+                return images[(i + 1) % len(images)]
+        for i, p in enumerate(images):
+            if p.name == last.name:
+                return images[(i + 1) % len(images)]
+    return images[0]
+
+
+# ---------------- systemd (timer/enable) ----------------
+
+def systemctl(*args):
+    return subprocess.run(['systemctl', *args], capture_output=True, text=True)
+
+
+def ensure_user_timer():
+    """Garante override do timer em ~/.config/systemd/user (semeado do pacote)."""
+    f = user_timer_file()
+    if f.exists():
+        return f
+    f.parent.mkdir(parents=True, exist_ok=True)
+    sysf = system_timer_file()
+    if sysf.exists():
+        shutil.copy(sysf, f)
+    else:
+        f.write_text(TIMER_TEMPLATE)
+    systemctl('--user', 'daemon-reload')
+    return f
+
+
+def read_interval():
+    """(valor, unidade) do timer em uso: override do usuário, senão o do pacote."""
+    for f in (user_timer_file(), system_timer_file()):
+        try:
+            m = re.search(r'^OnUnitActiveSec=\s*(\d+)\s*(s|min|h)?\s*$',
+                          f.read_text(), re.M)
+        except OSError:
+            continue
+        if m:
+            return int(m.group(1)), (m.group(2) or 'min')
+    return 30, 'min'
+
+
+def interval_jitter(value, unit):
+    """10% do intervalo, no mínimo 1s — trocas curtas ficam menos previsíveis."""
+    return max(1, value * UNIT_SECONDS[unit] // 10)
+
+
+def write_interval(value, unit):
+    """Reescreve o override do timer com novo intervalo + jitter. Retorna (valor, unidade, jitter)."""
+    value = int(value)
+    if value < 1:
+        raise ValueError('intervalo mínimo: 1')
+    if unit not in UNITS:
+        raise ValueError(f'unidade inválida: {unit}')
+    f = ensure_user_timer()
+    txt = f.read_text()
+    jitter = interval_jitter(value, unit)
+    txt, n = re.subn(r'^OnUnitActiveSec=.*$', f'OnUnitActiveSec={value}{unit}', txt, flags=re.M)
+    if not n:
+        txt = txt.replace('[Timer]', f'[Timer]\nOnUnitActiveSec={value}{unit}', 1)
+    txt, n = re.subn(r'^RandomizedDelaySec=.*$', f'RandomizedDelaySec={jitter}s', txt, flags=re.M)
+    if not n:
+        txt = txt.replace('[Timer]', f'[Timer]\nRandomizedDelaySec={jitter}s', 1)
+    f.write_text(txt)
+    systemctl('--user', 'daemon-reload')
+    if timer_active():
+        # daemon-reload não rearma timer ativo; restart aplica na hora
+        systemctl('--user', 'restart', TIMER_UNIT)
+    return value, unit, jitter
+
+
+def timer_active():
+    return systemctl('--user', 'is-active', TIMER_UNIT).stdout.strip() == 'active'
+
+
+def timer_enabled():
+    return systemctl('--user', 'is-enabled', TIMER_UNIT).stdout.strip() in ('enabled', 'enabled-runtime')
+
+
+def set_timer(enabled):
+    if enabled:
+        systemctl('--user', 'enable', '--now', TIMER_UNIT)
+    else:
+        systemctl('--user', 'disable', '--now', TIMER_UNIT)
+
+
+def timer_next_elapse():
+    """Próxima disparada em ISO-8601, ou None."""
+    res = systemctl('--user', 'show', TIMER_UNIT,
+                    '-p', 'NextElapseUSecRealtime', '--value')
+    raw = res.stdout.strip()
+    if res.returncode != 0 or not raw or raw in ('n/a', '0'):
+        return None
+    try:
+        us = int(raw)
+    except ValueError:
+        return None
+    if us <= 0:
+        return None
+    return datetime.fromtimestamp(us / 1_000_000, tz=timezone.utc).astimezone().isoformat(timespec='seconds')
+
+
+# ---------------- status ----------------
+
+def build_status():
+    cfg = load_config()
+    imgs = list_images(cfg['dir'])
+    current = get_current()
+    state = load_state()
+    value, unit = read_interval()
+    nxt = pick_sequential(imgs, state['last']) if cfg['mode'] == 'sequential' else None
+    return {
+        'version': VERSION,
+        'dir': cfg['dir'],
+        'mode': cfg['mode'],
+        'image_count': len(imgs),
+        'current': str(current) if current else None,
+        'current_name': current.name if current else None,
+        'next': str(nxt) if nxt else None,
+        'last_applied': state['last'],
+        'interval': {'value': value, 'unit': unit},
+        'timer': {'enabled': timer_enabled(), 'active': timer_active(),
+                  'next_elapse': timer_next_elapse()},
+        'config_file': str(config_dir() / 'config.json'),
+        'state_file': str(config_dir() / 'state.json'),
+        'timer_file': str(user_timer_file()),
+    }
+
+
+# ---------------- migração 2.x → 3.0 ----------------
+
+def plan_migration():
+    """Passos de migração pendentes (lista de dicts). Idempotente."""
+    steps = []
+    d = config_dir()
+    if (d / 'config').exists() and not (d / 'config.json').exists():
+        steps.append({'key': 'config',
+                      'detail': f'{d / "config"} → config.json'})
+    if (d / 'state').exists() and not (d / 'state.json').exists():
+        steps.append({'key': 'state',
+                      'detail': f'{d / "state"} → state.json'})
+    svc = user_unit_dir() / SERVICE_UNIT
+    if svc.exists():
+        try:
+            if '.local/bin' in svc.read_text():
+                steps.append({'key': 'service-unit',
+                              'detail': f'{svc} aponta pra ~/.local/bin → remove (a do pacote assume)'})
+        except OSError:
+            pass
+    for name in LEGACY_BINS:
+        p = legacy_bin_dir() / name
+        if p.exists():
+            steps.append({'key': f'legacy-bin:{name}',
+                          'detail': f'~/.local/bin/{name} → backup em config/legacy-bin/ (o /usr/bin assume)'})
+    return steps
+
+
+def run_migration(steps, dry_run=False):
+    done = []
+    for step in steps:
+        key = step['key']
+        if dry_run:
+            done.append((step, 'simulado'))
+            continue
+        if key == 'config':
+            load_config()  # auto-migra e grava config.json
+            done.append((step, 'ok'))
+        elif key == 'state':
+            load_state()
+            done.append((step, 'ok'))
+        elif key == 'service-unit':
+            svc = user_unit_dir() / SERVICE_UNIT
+            svc.unlink()
+            systemctl('--user', 'daemon-reload')
+            done.append((step, 'ok'))
+        elif key.startswith('legacy-bin:'):
+            name = key.split(':', 1)[1]
+            src = legacy_bin_dir() / name
+            backup_dir = config_dir() / 'legacy-bin'
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(backup_dir / name))
+            done.append((step, 'ok'))
+    return done
+
+
+def ensure_migrated():
+    """Chamado no começo de apply/status/list: só age se houver legado."""
+    if plan_migration():
+        run_migration(plan_migration())
+
+
+# ---------------- comandos ----------------
+
+def cmd_apply(args):
+    ensure_migrated()
+    cfg = load_config()
+    imgs = list_images(cfg['dir'])
+    if not imgs:
+        msg = f'nenhuma imagem em {cfg["dir"]}'
+        if args.json:
+            print(json.dumps({'error': msg}))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+    if cfg['mode'] == 'sequential':
+        pick = pick_sequential(imgs, load_state()['last'])
+    else:
+        pick = pick_shuffle(imgs, get_current())
+    set_wallpaper(pick)
+    save_state(pick)
+    if args.json:
+        print(json.dumps({'applied': str(pick), 'name': pick.name,
+                          'mode': cfg['mode'], 'image_count': len(imgs)},
+                         ensure_ascii=False))
+    else:
+        print(f'wallpaper trocado para: {pick} (modo {cfg["mode"]})')
+    return 0
+
+
+def cmd_set(args):
+    path = Path(expand_path(args.path))
+    if not path.is_file():
+        print(f'não é arquivo: {path}', file=sys.stderr)
+        return 1
+    if path.suffix.lower() not in IMG_EXTS:
+        print(f'extensão não é imagem ({path.suffix}): {path}', file=sys.stderr)
+        return 1
+    path = path.resolve()
+    set_wallpaper(path)
+    save_state(path)
+    if getattr(args, 'json', False):
+        print(json.dumps({'applied': str(path), 'name': path.name}, ensure_ascii=False))
+    else:
+        print(f'wallpaper trocado para: {path}')
+    return 0
+
+
+def cmd_status(args):
+    ensure_migrated()
+    st = build_status()
+    if args.json:
+        print(json.dumps(st, ensure_ascii=False, indent=2 if not args.json else None))
+        return 0
+    iv = st['interval']
+    tm = st['timer']
+    print(f'versão:        {st["version"]}')
+    print(f'pasta:         {st["dir"]}  ({st["image_count"]} imagens)')
+    print(f'modo:          {st["mode"]}')
+    print(f'atual:         {st["current_name"] or "—"}')
+    if st['next']:
+        print(f'próxima:       {Path(st["next"]).name}')
+    print(f'intervalo:     a cada {iv["value"]} {UNIT_LABEL[iv["unit"]]}')
+    print(f'timer:         {"ativo" if tm["active"] else "inativo"}'
+          f' · {"enabled" if tm["enabled"] else "disabled"}'
+          + (f' · próxima {tm["next_elapse"]}' if tm['next_elapse'] else ''))
+    return 0
+
+
+def cmd_list(args):
+    ensure_migrated()
+    cfg = load_config()
+    imgs = list_images(cfg['dir'])
+    current = get_current()
+    if args.json:
+        rows = [{'path': str(p), 'name': p.name, 'size': p.stat().st_size,
+                 'mtime': int(p.stat().st_mtime),
+                 'is_current': current is not None and p.absolute() == current.absolute()}
+                for p in imgs]
+        print(json.dumps(rows, ensure_ascii=False))
+    else:
+        for p in imgs:
+            mark = ' *' if current is not None and p.absolute() == current.absolute() else ''
+            print(f'{p.name}{mark}')
+    return 0
+
+
+def cmd_set_dir(args):
+    path = Path(expand_path(args.path))
+    if not path.is_dir():
+        print(f'não é pasta: {path}', file=sys.stderr)
+        return 1
+    cfg = load_config()
+    cfg['dir'] = str(path)
+    save_config(cfg)
+    print(f'pasta alterada para: {path}')
+    return 0
+
+
+def cmd_set_mode(args):
+    if args.mode not in MODES:
+        print(f'modo inválido: {args.mode}', file=sys.stderr)
+        return 1
+    cfg = load_config()
+    cfg['mode'] = args.mode
+    save_config(cfg)
+    print(f'modo: {args.mode}')
+    return 0
+
+
+def cmd_set_interval(args):
+    try:
+        value, unit, jitter = write_interval(args.value, args.unit)
+    except (ValueError, OSError) as exc:
+        print(f'erro ao gravar timer: {exc}', file=sys.stderr)
+        return 1
+    print(f'intervalo: a cada {value} {UNIT_LABEL[unit]} (jitter {jitter}s, já valendo)')
+    return 0
+
+
+def cmd_toggle_timer(args):
+    enabled = args.cmd == 'enable'
+    set_timer(enabled)
+    print('slideshow ativado' if enabled else 'slideshow desativado')
+    return 0
+
+
+def cmd_migrate(args):
+    steps = plan_migration()
+    if not steps:
+        print('nada a migrar — tudo já está em 3.0')
+        return 0
+    done = run_migration(steps, dry_run=args.dry_run)
+    verb = 'migraria' if args.dry_run else 'migrado'
+    print(f'{len(done)} passo(s) {verb}:')
+    for step, status in done:
+        print(f'  [{status}] {step["key"]}: {step["detail"]}')
+    return 0
+
+
+def cmd_version(_args):
+    print(VERSION)
+    return 0
+
+
+# ---------------- argparse ----------------
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description='Slideshow de wallpapers para GNOME/Pop!_OS sem extensão do shell.')
+    p.add_argument('--version', action='version', version=f'%(prog)s {VERSION}')
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    sp = sub.add_parser('apply', help='escolhe e aplica agora')
+    sp.add_argument('--json', action='store_true')
+    sp.set_defaults(fn=cmd_apply)
+
+    sp = sub.add_parser('set', help='aplica uma imagem específica')
+    sp.add_argument('path')
+    sp.add_argument('--json', action='store_true')
+    sp.set_defaults(fn=cmd_set)
+
+    sp = sub.add_parser('status', help='estado completo')
+    sp.add_argument('--json', action='store_true')
+    sp.set_defaults(fn=cmd_status)
+
+    sp = sub.add_parser('list', help='imagens da pasta')
+    sp.add_argument('--json', action='store_true')
+    sp.set_defaults(fn=cmd_list)
+
+    sp = sub.add_parser('set-dir', help='troca a pasta de wallpapers')
+    sp.add_argument('path')
+    sp.set_defaults(fn=cmd_set_dir)
+
+    sp = sub.add_parser('set-mode', help='shuffle | sequential')
+    sp.add_argument('mode', choices=MODES)
+    sp.set_defaults(fn=cmd_set_mode)
+
+    sp = sub.add_parser('set-interval', help='reescreve o timer do usuário')
+    sp.add_argument('value', type=int)
+    sp.add_argument('unit', choices=UNITS)
+    sp.set_defaults(fn=cmd_set_interval)
+
+    sp = sub.add_parser('enable', help='liga o timer')
+    sp.set_defaults(fn=cmd_toggle_timer)
+
+    sp = sub.add_parser('disable', help='desliga o timer')
+    sp.set_defaults(fn=cmd_toggle_timer)
+
+    sp = sub.add_parser('migrate', help='migração 2.x → 3.0')
+    sp.add_argument('--dry-run', action='store_true')
+    sp.set_defaults(fn=cmd_migrate)
+
+    sp = sub.add_parser('version', help='imprime a versão')
+    sp.set_defaults(fn=cmd_version)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
