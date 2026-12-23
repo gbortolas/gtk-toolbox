@@ -29,7 +29,7 @@ import subprocess
 import sys
 import time
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 APP_NAME = 'system-monitor'
 
 HZ = os.sysconf('SC_CLK_TCK')
@@ -596,18 +596,32 @@ def read_gpu_amdgpu(sysroot='/sys'):
         except (OSError, ValueError):
             continue
         temp = 0.0
-        for hwmon in ('hwmon', ):
-            hdir = os.path.join(dev, hwmon)
-            try:
-                for h in sorted(os.listdir(hdir)):
-                    with open(os.path.join(hdir, h, 'temp1_input')) as fh:
+        power = 0.0
+        hdir = os.path.join(dev, 'hwmon')
+        try:
+            for h in sorted(os.listdir(hdir)):
+                try:
+                    with open(os.path.join(hdir, h,
+                                           'temp1_input')) as fh:
                         temp = round(int(fh.read().strip()) / 1000.0, 1)
-                    break
-            except OSError:
-                continue
-        out.append({'name': f'GPU {card[4:]} (amdgpu)', 'util': util,
-                    'mem_used': mem_used, 'mem_total': mem_total,
-                    'temp': temp, 'driver': 'amdgpu'})
+                except (OSError, ValueError):
+                    pass
+                try:
+                    # power1_average em mW (cards recentes expõem)
+                    with open(os.path.join(hdir, h,
+                                           'power1_average')) as fh:
+                        power = round(int(fh.read().strip()) / 1000.0, 1)
+                except (OSError, ValueError):
+                    pass
+                break
+        except OSError:
+            pass
+        g = {'name': f'GPU {card[4:]} (amdgpu)', 'util': util,
+             'mem_used': mem_used, 'mem_total': mem_total,
+             'temp': temp, 'driver': 'amdgpu'}
+        if power:
+            g['power_w'] = power
+        out.append(g)
     return out
 
 

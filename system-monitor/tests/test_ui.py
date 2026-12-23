@@ -11,6 +11,7 @@ Precisa de gi (PyGObject): roda no /usr/bin/python3 do sistema;
 python3 sem gi (conda etc.) pula o caso. Janela sem present() — GTK 4
 constrói widget sem display.
 """
+import cairo
 import importlib.util
 import json
 import os
@@ -50,7 +51,8 @@ ui = load_module('sysmon_ui', UI_PATH)
 def make_snap(**over):
     snap = {
         'ts': 1.0, 'uptime': 100.0, 'load': [1.0, 0.5, 0.2],
-        'cpu': {'total': 42.0, 'cores': [10.0] * 32},
+        'cpu': {'total': 42.0, 'cores': [10.0] * 32,
+                'freq_cur': [4200.0] * 32, 'freq_max': [4500.0] * 32},
         'mem': {'total': 128 * 1024 ** 3, 'used': 64 * 1024 ** 3,
                 'available': 64 * 1024 ** 3, 'swap_total': 0,
                 'swap_used': 0},
@@ -140,6 +142,61 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(chart.fmt(2048), '2.0K')
         self.assertEqual(chart.unit, '/s')
 
+    # ---------------- tema claro/escuro (T05) ----------------
+
+    def test_theme_palettes(self):
+        orig = ui._is_dark
+        try:
+            ui._is_dark = lambda: True
+            grid_d, bg_d = ui._theme()
+            ui._is_dark = lambda: False
+            grid_l, bg_l = ui._theme()
+        finally:
+            ui._is_dark = orig
+        self.assertEqual(grid_d, ui.GRID)
+        self.assertEqual(grid_l, ui.GRID_L)
+        self.assertLess(bg_d[0], bg_l[0])  # tooltip escuro vs claro
+
+    def test_chart_draws_in_both_themes(self):
+        chart = ui.Chart(ui._series([('a', (1, 0, 0), 1.0)]))
+        chart.append([1.0])
+        chart.append([2.0])
+        chart.readout = 'x'
+        chart._hover_x = 100.0
+        orig = ui._is_dark
+        try:
+            for dark in (True, False):
+                ui._is_dark = lambda d=dark: d
+                surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 300, 120)
+                chart._draw(None, cairo.Context(surface), 300, 120)
+        finally:
+            ui._is_dark = orig
+
+    # ---------------- hover no heat (T03) ----------------
+
+    def test_heat_hover_rows(self):
+        chart = ui.Chart(ui._series([('core0', (0.2, 0.4, 0.9), 1.0),
+                                     ('core1', (0.9, 0.4, 0.2), 1.0),
+                                     ('total', (1, 1, 1), 2.0)]))
+        chart.append([10.0, 20.0, 15.0])
+        chart.append([30.0, 40.0, 35.0])
+        rows = chart._heat_rows(1)
+        self.assertEqual(rows[0], 'core1  40%')
+        self.assertIn('mín 20%', rows[1])
+        self.assertIn('máx 40%', rows[1])
+
+    def test_heat_hover_draws(self):
+        # smoke: heat + hover desenhando num surface não explode
+        chart = ui.Chart(ui._series([('core0', (0.2, 0.4, 0.9), 1.0),
+                                     ('total', (1, 1, 1), 2.0)]))
+        chart.append([10.0, 15.0])
+        chart.append([30.0, 35.0])
+        chart.draw_mode = 'heat'
+        chart._hover_x = 80.0
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 300, 120)
+        cr = cairo.Context(surface)
+        chart._draw(None, cr, 300, 120)
+
     def test_hover_tracks_and_leaves(self):
         chart = ui.Chart(ui._series([('a', (1, 0, 0), 1.0)]))
         chart._on_motion(None, 120.0, 10.0)
@@ -180,11 +237,26 @@ class ChartTests(unittest.TestCase):
 @unittest.skipUnless(HAS_GI, 'teste de UI precisa de PyGObject (gi)')
 class WindowTests(unittest.TestCase):
     def setUp(self):
+        # XDG isolado: _load_prefs lê o config de verdade e os testes
+        # que salvam prefs (jump, ordenação…) vazariam entre classes.
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.cfg_home = td.name
+        self._old_xdg = os.environ.get('XDG_CONFIG_HOME')
+        os.environ['XDG_CONFIG_HOME'] = td.name
+        self.addCleanup(self._restore_xdg)
         self.app = ui.MonitorApp()
         # Sem run(): o GTK avisa "windows must be added after startup"
         # (aviso inofensivo; emit('startup') manual segfaulta — app não
         # está registrado no bus).
         self.win = ui.MonitorWindow(self.app)
+        self.win._gpu_stop = True  # sem poll de GPU nos testes de janela
+
+    def _restore_xdg(self):
+        if self._old_xdg is None:
+            os.environ.pop('XDG_CONFIG_HOME', None)
+        else:
+            os.environ['XDG_CONFIG_HOME'] = self._old_xdg
 
     def test_stack_has_both_pages(self):
         stack = self.win._stack
@@ -209,6 +281,134 @@ class WindowTests(unittest.TestCase):
                          '55.0 °C')
         # discos: duas linhas criadas
         self.assertEqual(sorted(self.win._disk_rows), ['/', '/home'])
+
+    # ---------------- sub-nav (T01) ----------------
+
+    def test_subnav_structure(self):
+        win = self.win
+        # Adw 1.1 do ViewStack não expõe get_name(page)/get_title(page);
+        # a ordem dos títulos do switcher é a dos add_titled.
+        titles = win.sub_switcher.get_stack().get_visible_child_name()
+        self.assertEqual(titles, 'geral')
+        order = []
+        for name in ('geral', 'cpu', 'mem', 'net', 'disks', 'gpu',
+                     'temps'):
+            page = win.sub_stack.get_child_by_name(name)
+            self.assertIsNotNone(page, f'página {name!r} ausente')
+            order.append(name)
+        self.assertEqual(order, ['geral', 'cpu', 'mem', 'net', 'disks',
+                                 'gpu', 'temps'])
+        self.assertIs(win.sub_switcher.get_stack(), win.sub_stack)
+
+    def test_subnav_pages_are_independent(self):
+        # cada seção tem scroller próprio (não volta a coluna única)
+        win = self.win
+        self.assertIsNot(win.cpu_page.get_parent(),
+                         win.sub_stack.get_child_by_name('mem'))
+        # charts seguem acessíveis como atributo da janela
+        self.assertIsNotNone(win.cpu_chart)
+        self.assertIsNotNone(win.mem_chart)
+
+    def test_subnav_switch_pages(self):
+        self.win.sub_stack.set_visible_child_name('net')
+        self.assertEqual(self.win.sub_stack.get_visible_child_name(),
+                         'net')
+
+    # ---------------- visão geral (T06) ----------------
+
+    def test_overview_cards_exist(self):
+        win = self.win
+        self.assertEqual(sorted(win.ov_cards),
+                         ['cpu', 'disks', 'gpu', 'mem', 'net',
+                          'processes', 'temps'])
+        # gpu nasce escondido (só aparece com dado)
+        self.assertFalse(win.ov_cards['gpu']['card'].get_visible())
+
+    def test_overview_jump(self):
+        win = self.win
+        win._ov_jump(None, 'net')
+        self.assertEqual(win.sub_stack.get_visible_child_name(), 'net')
+        win._ov_jump(None, 'processes')
+        self.assertEqual(win._stack.get_visible_child_name(),
+                         'processos')
+        win._stack.set_visible_child_name('recursos')
+
+    def test_overview_updates_from_snap(self):
+        win = self.win
+        win._on_snap(make_snap())
+        desc = win.ov_cards['cpu']['value'].get_text()
+        self.assertIn('%', desc)
+        self.assertIn('GHz', desc)
+        self.assertIn('/', win.ov_cards['mem']['value'].get_text())
+        self.assertIn('↓', win.ov_cards['net']['value'].get_text())
+
+    def test_overview_gpu_card_shows(self):
+        win = self.win
+        win._on_gpu([{'name': 'NVIDIA GeForce RTX 3060', 'util': 45.0,
+                      'mem_used': 1 << 30, 'mem_total': 12 << 30,
+                      'temp': 66.0}])
+        self.assertTrue(win.ov_cards['gpu']['card'].get_visible())
+        desc = win.ov_cards['gpu']['value'].get_text()
+        self.assertIn('RTX 3060', desc)
+        self.assertIn('45%', desc)
+
+    def test_gpu_power_chart_and_vram_pct(self):
+        # T07: power_w liga o chart de potência; VRAM ganha o %
+        win = self.win
+        win._on_gpu([{'name': 'NVIDIA GeForce RTX 3060', 'util': 45.0,
+                      'mem_used': 6 << 30, 'mem_total': 12 << 30,
+                      'temp': 66.0, 'power_w': 122.0}])
+        entry = win._gpu_entries[0]
+        self.assertTrue(entry['pchart'].get_visible())
+        self.assertEqual(list(entry['pchart'].series[0]['values']),
+                         [122.0])
+        self.assertGreaterEqual(entry['peak'], 122.0 * 1.25)
+        self.assertIn('50%', entry['vram_lbl'].get_text())
+        # sem power_w: chart continua escondido
+        win._on_gpu([{'name': 'GPU 0 (amdgpu)', 'util': 5.0,
+                      'mem_used': 1 << 30, 'mem_total': 8 << 30}])
+        entry = win._gpu_entries[0]  # mesmo slot: sem power agora
+        # (o chart já estava ligado pelo 1º dado; só não RECEBE novo)
+        self.assertEqual(len(entry['pchart'].series[0]['values']), 1)
+
+    def test_sort_arrow_on_active_item(self):
+        # T08: a seta de ordem vive no item ativo do dropdown
+        # (a factory a pinta via _sort_arrow; o model é estável)
+        win = self.win
+        self.assertEqual(win._sort_arrow(0), ' ↓')  # cpu ativo, desc
+        self.assertEqual(win._sort_arrow(2), '')
+        win._on_order_clicked(None)
+        self.assertEqual(win._sort_arrow(0), ' ↑')
+        win.sort_dropdown.set_selected(2)  # RSS
+        pump(0.2)
+        self.assertEqual(win._sort_arrow(0), '')
+        self.assertEqual(win._sort_arrow(2), ' ↓')
+        # e o model nunca foi trocado (sexta via: 5 strings puras)
+        model = win.sort_dropdown.get_model()
+        self.assertEqual([model.get_string(i)
+                          for i in range(model.get_n_items())],
+                         win._sort_labels)
+
+    # ---------------- navegação por teclado (T10) ----------------
+
+    def test_ctrl_number_navigates(self):
+        win = self.win
+        mods = Gdk.ModifierType.CONTROL_MASK
+        self.assertTrue(
+            win._on_key(None, Gdk.keyval_from_name('3'), 0, mods))
+        self.assertEqual(win.sub_stack.get_visible_child_name(),
+                         'mem')
+        self.assertEqual(win._stack.get_visible_child_name(),
+                         'recursos')
+        # Ctrl+8 sai dos recursos pra aba Processos
+        self.assertTrue(
+            win._on_key(None, Gdk.keyval_from_name('8'), 0, mods))
+        self.assertEqual(win._stack.get_visible_child_name(),
+                         'processos')
+        # Ctrl+1 volta pra visão geral
+        win._on_key(None, Gdk.keyval_from_name('1'), 0, mods)
+        self.assertEqual(win.sub_stack.get_visible_child_name(),
+                         'geral')
 
     def test_cpu_freq_in_readout_and_chart(self):
         cpu = {'total': 42.0, 'cores': [10.0] * 4,
@@ -558,6 +758,44 @@ class ProcessTests(unittest.TestCase):
         self.win._toggle_collapse(10)  # reabre
         self.assertEqual(self.store_pids(), [1, 10, 11, 12])
 
+    def test_pid_search(self):
+        # T04: query numérica acha por PID (substring)
+        self._tree_setup()
+        self.set_query('11')
+        self.assertEqual(self.store_pids(), [11])
+        self.set_query('1')  # substring: 1, 10, 11, 12
+        self.assertEqual(sorted(self.store_pids()), [1, 10, 11, 12])
+        self.set_query('')
+
+    def test_catalog_audit(self):
+        # T04: strings que escaparam pro pt-BR vivo estão no catálogo
+        for key in ('about app', 'collapse all', 'expand all',
+                    'iface', 'order', 'n processes'):
+            self.assertIn(key, ui._CATALOG)
+
+    def test_tree_toggle_all(self):
+        # T02: expandir/recolher tudo
+        self._tree_setup()
+        self.win._view_btns[True].set_active(True)  # Árvore
+        pump(0.2)
+        self.assertTrue(self.win._tree_all_btn.get_visible())
+        self.win._on_toggle_all(None)  # nada recolhido → recolhe tudo
+        self.assertEqual(self.win._collapsed, {1, 10})
+        self.assertEqual(self.store_pids(), [1, 12])  # só raízes
+        self.assertEqual(self.win._tree_all_btn.get_icon_name(),
+                         'format-indent-less-symbolic')
+        self.win._on_toggle_all(None)  # algo recolhido → expande tudo
+        self.assertFalse(self.win._collapsed)
+        self.assertEqual(self.store_pids(), [1, 10, 11, 12])
+        # colapsar um só já inverte o ícone do botão
+        self.win._toggle_collapse(10)
+        self.assertEqual(self.win._tree_all_btn.get_icon_name(),
+                         'format-indent-less-symbolic')
+        # no modo Lista o botão some
+        self.win._view_btns[False].set_active(True)
+        pump(0.2)
+        self.assertFalse(self.win._tree_all_btn.get_visible())
+
     def test_tree_off_with_query(self):
         # busca ativa: lista solta mesmo com Árvore ligada
         self._tree_setup()
@@ -785,19 +1023,32 @@ class AppTests(unittest.TestCase):
 
     def test_menu_actions_exist(self):
         app = self._app_with_window()
-        for name in ('goto-recursos', 'goto-processos', 'refresh',
-                     'about'):
+        for name in ('goto', 'refresh', 'about'):
             self.assertIsNotNone(app.window.lookup_action(name))
 
     def test_menu_goto_tabs(self):
         app = self._app_with_window()
         win = app.window
-        win.lookup_action('goto-processos').emit('activate', None)
+        win.lookup_action('goto').emit(
+            'activate', GLib.Variant.new_string('processos'))
         self.assertEqual(win._stack.get_visible_child_name(),
                          'processos')
-        win.lookup_action('goto-recursos').emit('activate', None)
+        win.lookup_action('goto').emit(
+            'activate', GLib.Variant.new_string('recursos'))
         self.assertEqual(win._stack.get_visible_child_name(),
                          'recursos')
+
+    def test_menu_goto_subpage(self):
+        # win.goto leva a sub-seção E garante a aba Recursos
+        app = self._app_with_window()
+        win = app.window
+        win.lookup_action('goto').emit(
+            'activate', GLib.Variant.new_string('processos'))
+        win.lookup_action('goto').emit(
+            'activate', GLib.Variant.new_string('gpu'))
+        self.assertEqual(win._stack.get_visible_child_name(),
+                         'recursos')
+        self.assertEqual(win.sub_stack.get_visible_child_name(), 'gpu')
 
     def test_about_dialog_presents(self):
         app = self._app_with_window()
@@ -809,7 +1060,8 @@ class AppTests(unittest.TestCase):
         win = app.window
         win._cpu_mode_btns['heat'].set_active(True)
         win._view_btns[True].set_active(True)  # Árvore
-        win.lookup_action('goto-processos').emit('activate', None)
+        win.lookup_action('goto').emit(
+            'activate', GLib.Variant.new_string('processos'))
         cfg = Path(self.cfg_home) / 'system-monitor' / 'config.json'
         self.assertTrue(cfg.exists())
         data = json.loads(cfg.read_text())
@@ -920,6 +1172,41 @@ class AppTests(unittest.TestCase):
         win._watch_stop = True  # retry lançou supervisor de verdade
         win._proc_stop = True
 
+    def test_prefs_subpage_and_window_size(self):
+        # T09: sub-page e tamanho da janela sobrevivem à sessão
+        app = self._app_with_window()
+        win = app.window
+        win.sub_stack.set_visible_child_name('net')
+        win._save_prefs()
+        cfg_path = (Path(self.cfg_home) / 'system-monitor'
+                    / 'config.json')
+        cfg = json.loads(cfg_path.read_text())
+        self.assertEqual(cfg['sub_page'], 'net')
+        # nova janela restaura sub-page e tamanho
+        cfg_path.write_text(json.dumps({'tab': 'recursos',
+                                        'sub_page': 'disks',
+                                        'win_w': 1234, 'win_h': 567}))
+        win2 = ui.MonitorWindow(app)
+        win2._gpu_stop = True
+        self.assertEqual(win2.sub_stack.get_visible_child_name(),
+                         'disks')
+        self.assertEqual(win2.get_default_size(), (1234, 567))
+        win2.destroy()
+
+    def test_human_uptime(self):
+        # T11: formatação do uptime no chip
+        self.assertEqual(ui.human_uptime(3 * 86400 + 4 * 3600), '3d 4h')
+        self.assertEqual(ui.human_uptime(4 * 3600 + 12 * 60), '4h 12m')
+        self.assertEqual(ui.human_uptime(12 * 60 + 30), '12m 30s')
+        self.assertEqual(ui.human_uptime(0), '0m 00s')
+
+    def test_human_uptime(self):
+        # T11: formatação do uptime no chip
+        self.assertEqual(ui.human_uptime(3 * 86400 + 4 * 3600), '3d 4h')
+        self.assertEqual(ui.human_uptime(4 * 3600 + 12 * 60), '4h 12m')
+        self.assertEqual(ui.human_uptime(12 * 60 + 30), '12m 30s')
+        self.assertEqual(ui.human_uptime(0), '0m 00s')
+
     def test_chips_update(self):
         app = self._app_with_window()
         win = app.window
@@ -928,6 +1215,8 @@ class AppTests(unittest.TestCase):
         self.assertIn('%', win.chip_cpu.get_text())
         self.assertIn('RAM', win.chip_mem.get_text())
         self.assertIn('↓', win.chip_net.get_text())
+        # T11: chip de loadavg + uptime (fixture: load 1.0, up 100 s)
+        self.assertEqual(win.chip_load.get_text(), '1.0 · 1m 40s')
 
 
 if __name__ == '__main__':

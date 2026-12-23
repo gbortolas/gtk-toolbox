@@ -27,12 +27,27 @@ import cairo
 import gi
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
-from gi.repository import Adw, Gtk, Gio, GLib, GObject, Gdk  # noqa: E402
+from gi.repository import Adw, Gtk, Gio, GLib, GObject, Gdk, Pango  # noqa: E402
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 APP_ID = 'dev.gbortolas.system-monitor'
 CHART_POINTS = 120          # 2 minutos de histórico a 1 Hz
 GRID = (0.55, 0.58, 0.63)
+GRID_L = (0.22, 0.24, 0.29)
+
+
+def _is_dark():
+    try:
+        return Adw.StyleManager.get_default().get_dark()
+    except Exception:
+        return True
+
+
+def _theme():
+    """(grade/rótulos, fundo do tooltip) conforme o tema (T05)."""
+    if _is_dark():
+        return GRID, (0.08, 0.09, 0.11, 0.92)
+    return GRID_L, (0.96, 0.96, 0.97, 0.95)
 
 # ---------------- i18n (catálogo embutido, en → pt) ----------------
 
@@ -67,11 +82,18 @@ _CATALOG = {
     'details': 'Detalhes',
     'details gone': 'processo {pid} já era',
     'refresh': 'Atualizar',
+    'overview': 'visão geral',
     'no cli title': 'system-monitor não encontrado',
     'no cli desc': ('Instale o pacote ou coloque o CLI system-monitor '
                     'no PATH.'),
     'retry': 'Tentar de novo',
     'stale': '⚠ sem dados',
+    'about app': 'Sobre o System Monitor',
+    'collapse all': 'recolher tudo',
+    'expand all': 'expandir tudo',
+    'iface': 'iface',
+    'order': 'ordem',
+    'n processes': 'processos',
 }
 
 
@@ -145,6 +167,19 @@ def fmt_ago(sec):
     return f'-{m}m' if s == 0 else f'-{m}m{s:02d}s'
 
 
+def human_uptime(seconds):
+    """3d 4h / 4h 12m / 12m 30s — o chip de uptime do header."""
+    s = int(seconds)
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    if d:
+        return f'{d}d {h}h'
+    if h:
+        return f'{h}h {m:02d}m'
+    return f'{m}m {s:02d}s'
+
+
 def smooth_path(cr, pts):
     """Catmull-Rom → bezier: curva suave passando por todos os pontos."""
     cr.move_to(*pts[0])
@@ -188,6 +223,12 @@ class Chart(Gtk.DrawingArea):
         motion.connect('motion', self._on_motion)
         motion.connect('leave', self._on_leave)
         self.add_controller(motion)
+        # troca de tema (claro/escuro) repinta o chart na hora
+        try:
+            Adw.StyleManager.get_default().connect(
+                'notify::dark', lambda *_: self.queue_draw())
+        except Exception:
+            pass
 
     def set_scale(self, scale):
         self.scale = max(float(scale), 1e-9)
@@ -241,12 +282,14 @@ class Chart(Gtk.DrawingArea):
         scale = max(self._shown, 1e-9)
         x0, y0, plot_w, plot_h = self._plot(width, height)
         offset = cap - count
+        grid_rgb, _tip_bg = _theme()
 
         # grade + rótulos do eixo Y
         cr.set_font_size(9)
         for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
             y = y0 + plot_h * (1 - frac)
-            cr.set_source_rgba(*GRID, 0.3 if frac in (0.0, 0.5) else 0.13)
+            cr.set_source_rgba(*grid_rgb,
+                               0.3 if frac in (0.0, 0.5) else 0.13)
             cr.set_line_width(1)
             cr.move_to(x0, y)
             cr.line_to(x0 + plot_w, y)
@@ -258,7 +301,7 @@ class Chart(Gtk.DrawingArea):
                 val = scale * frac
             label = self.fmt(val) + self.unit
             tw = cr.text_extents(label)[2]
-            cr.set_source_rgba(*GRID, 0.85)
+            cr.set_source_rgba(*grid_rgb, 0.85)
             cr.move_to(x0 - 6 - tw, y + 3)
             cr.show_text(label)
 
@@ -266,7 +309,7 @@ class Chart(Gtk.DrawingArea):
         for frac in (0.0, 0.5, 1.0):
             label = fmt_ago(round((1 - frac) * (cap - 1)))
             tw = cr.text_extents(label)[2]
-            cr.set_source_rgba(*GRID, 0.7)
+            cr.set_source_rgba(*grid_rgb, 0.7)
             x = min(max(x0 + frac * plot_w - tw / 2, x0),
                     x0 + plot_w - tw)
             cr.move_to(x, y0 + plot_h + 13)
@@ -339,7 +382,7 @@ class Chart(Gtk.DrawingArea):
                              offset, count, cap)
 
         if self.readout:
-            cr.set_source_rgba(*GRID, 0.95)
+            cr.set_source_rgba(*grid_rgb, 0.95)
             cr.set_font_size(11)
             cr.move_to(x0 + 4, y0 + 13)
             cr.show_text(self.readout)
@@ -350,10 +393,27 @@ class Chart(Gtk.DrawingArea):
                     offset, count, cap):
         """Crosshair + tooltip com os valores no ponto sob o mouse."""
         hx = min(max(self._hover_x, x0), x0 + plot_w)
+        if self.draw_mode == 'heat':
+            # as faixas do heat são espaciais (uma por core), não
+            # temporais: o hover responde pela banda sob o mouse —
+            # núcleo, valor atual e mín/máx do histórico (T03)
+            ncore = len(self.series) - 1
+            if ncore >= 1:
+                band = plot_w / ncore
+                ci = min(max(int((hx - x0) / band), 0), ncore - 1)
+                cr.set_source_rgba(1, 1, 1, 0.4)
+                cr.set_line_width(1.5)
+                cr.rectangle(x0 + ci * band + 0.75, y0 + 0.75,
+                             max(band - 1.5, 1), plot_h - 1.5)
+                cr.stroke()
+                self._tooltip_box(cr, self._heat_rows(ci), hx,
+                                  x0, y0, plot_w, plot_h)
+            return
         idx = int(round((hx - x0) / plot_w * (cap - 1))) - offset
         idx = max(0, min(idx, count - 1))
         hx = x0 + (offset + idx) / (cap - 1) * plot_w
-        cr.set_source_rgba(*GRID, 0.55)
+        grid_rgb, _ = _theme()
+        cr.set_source_rgba(*grid_rgb, 0.55)
         cr.set_line_width(1)
         cr.move_to(hx, y0)
         cr.line_to(hx, y0 + plot_h)
@@ -370,15 +430,30 @@ class Chart(Gtk.DrawingArea):
             rows.append(f"{ser['name']}  {self.fmt(val)}{self.unit}")
         if len(self.series) > 6:
             rows.append(f"{len(self.series)} séries")
+        self._tooltip_box(cr, rows, hx, x0, y0, plot_w, plot_h)
+
+    def _heat_rows(self, ci):
+        """Linhas do tooltip do heat: valor atual + mín/máx do core."""
+        vals = list(self.series[ci]['values'])
+        return [f"core{ci}  {vals[-1]:.0f}%",
+                f"mín {min(vals):.0f}%   máx {max(vals):.0f}%"]
+
+    def _tooltip_box(self, cr, rows, hx, x0, y0, plot_w, plot_h):
+        grid_rgb, tip_bg = _theme()
         cr.set_font_size(10)
         box_w = max(cr.text_extents(r)[2] for r in rows) + 16
         box_h = len(rows) * 14 + 8
         bx = hx + 10 if hx + 10 + box_w < x0 + plot_w else hx - 10 - box_w
         by = max(y0 + 2, min(y0 + plot_h - box_h, y0 + plot_h / 2 - box_h / 2))
-        cr.set_source_rgba(0.08, 0.09, 0.11, 0.92)
+        cr.set_source_rgba(*tip_bg)
         cr.rectangle(bx, by, box_w, box_h)
         cr.fill()
-        cr.set_source_rgba(*GRID, 1.0)
+        if tip_bg[0] > 0.5:  # tema claro: borda pra separar do fundo
+            cr.set_source_rgba(*grid_rgb, 0.3)
+            cr.set_line_width(1)
+            cr.rectangle(bx + 0.5, by + 0.5, box_w - 1, box_h - 1)
+            cr.stroke()
+        cr.set_source_rgba(*grid_rgb, 1.0)
         for i, row in enumerate(rows):
             cr.move_to(bx + 8, by + 17 + i * 14)
             cr.show_text(row)
@@ -392,6 +467,7 @@ class Chart(Gtk.DrawingArea):
         entries = [(ser, ser['values'][-1]) for ser in shown]
         if len(self.series) > 6:
             entries.append(({'name': f"{len(self.series)}×"}, None))
+        grid_rgb, _ = _theme()
         cr.set_font_size(9.5)
         tw = max(cr.text_extents(f"{e[0]['name']}  "
                                  f"{self.fmt(e[1]) if e[1] is not None else ''}"
@@ -407,8 +483,8 @@ class Chart(Gtk.DrawingArea):
                 cr.fill()
                 bx += 9
             else:
-                cr.set_source_rgba(*GRID, 0.8)
-            cr.set_source_rgba(*GRID, 0.9)
+                cr.set_source_rgba(*grid_rgb, 0.8)
+            cr.set_source_rgba(*grid_rgb, 0.9)
             cr.move_to(bx, y0 + 9)
             cr.show_text(label)
             bx = x0 + plot_w - tw - 4
@@ -556,6 +632,39 @@ def _on_kill_clicked(btn):
 
 # ---------------- janela ----------------
 
+# páginas do sub-nav de Recursos, na ordem (Ctrl+1..7 navegam)
+SUB_PAGES = ['geral', 'cpu', 'mem', 'net', 'disks', 'gpu', 'temps']
+
+
+def _sort_factory(win):
+    """Factory do dropdown de ordenação: a chave ativa ganha a seta
+    de ordem (T08). O model fica estável de propósito — set_model no
+    meio do notify::selected corria o DropDown 4.6 ao segfault, e o
+    rebuild no idle sobrescrevia a seleção pendente do usuário. O
+    popover re-binda os itens ao abrir, então a seta vive fresca."""
+    factory = Gtk.SignalListItemFactory()
+
+    def setup(_f, item):
+        lbl = Gtk.Label()
+        lbl.set_xalign(0.0)
+        item.set_child(lbl)
+
+    def bind(_f, item):
+        lbl = item.get_child()
+        lbl.set_text(item.get_item().get_string()
+                     + win._sort_arrow(item.get_position()))
+
+    factory.connect('setup', setup)
+    factory.connect('bind', bind)
+    return factory
+
+
+def _sub_titles():
+    return [_('overview').title(), 'CPU', _('memory').title(),
+            _('network').title(), _('disks').title(), 'GPU',
+            _('temperatures').title()]
+
+
 class MonitorWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app)
@@ -579,32 +688,47 @@ class MonitorWindow(Adw.ApplicationWindow):
         self.chip_cpu = Gtk.Label(label='')
         self.chip_mem = Gtk.Label(label='')
         self.chip_net = Gtk.Label(label='')
+        self.chip_load = Gtk.Label(label='')
+        self.chip_load.set_tooltip_text('load average (1m) · uptime')
         self.stale_chip = Gtk.Label(label=_('stale'))
         self.stale_chip.set_visible(False)
         for chip in (self.chip_cpu, self.chip_mem, self.chip_net,
-                     self.stale_chip):
+                     self.chip_load, self.stale_chip):
             chip.add_css_class('dim-label')
             chip_box.append(chip)
         header.pack_start(chip_box)
 
-        # menu (GMenu): abas, atualizar, sobre
+        # menu (GMenu) parametrizado: win.goto(<página>) leva a qualquer
+        # sub-seção ou aba; atalhos Ctrl+1..8 mostram como labels.
         menu = Gio.Menu()
         sec = Gio.Menu()
-        sec.append(_('resources'), 'win.goto-recursos')
-        sec.append(_('processes'), 'win.goto-processos')
+        for i, (page, title) in enumerate(
+                zip(SUB_PAGES, _sub_titles()), start=1):
+            # accel no GMenuItem (não no GMenu): o popover renderiza
+            item = Gio.MenuItem.new(title, f'win.goto::{page}')
+            item.set_attribute_value(
+                'accel', GLib.Variant.new_string(f'Ctrl+{i}'))
+            sec.append_item(item)
         menu.append_section(None, sec)
         sec = Gio.Menu()
+        item = Gio.MenuItem.new(_('processes'), 'win.goto::processos')
+        item.set_attribute_value(
+            'accel', GLib.Variant.new_string('Ctrl+8'))
+        sec.append_item(item)
         sec.append(_('refresh'), 'win.refresh')
         menu.append_section(None, sec)
         sec = Gio.Menu()
-        sec.append('Sobre o System Monitor', 'win.about')
+        sec.append(_('about app'), 'win.about')
         menu.append_section(None, sec)
         menu_btn = Gtk.MenuButton(icon_name='open-menu-symbolic',
                                   tooltip_text='menu')
         menu_btn.set_menu_model(menu)
         header.pack_end(menu_btn)
-        for name in ('goto-recursos', 'goto-processos', 'refresh',
-                     'about'):
+        act_goto = Gio.SimpleAction.new(
+            'goto', GLib.VariantType.new('s'))
+        act_goto.connect('activate', self._on_goto)
+        self.add_action(act_goto)
+        for name in ('refresh', 'about'):
             act = Gio.SimpleAction.new(name, None)
             act.connect('activate', self._on_menu_action)
             self.add_action(act)
@@ -614,10 +738,37 @@ class MonitorWindow(Adw.ApplicationWindow):
         stack.set_vexpand(True)
         content.append(stack)
 
-        scroller, page = self._scrolled_page()
-        stack.add_titled(scroller, 'recursos', _('resources').title())
+        # ---- Recursos: sub-nav com uma página por seção ----
+        # Antes era uma coluna única (CPU, mem, rede, GPU, temps,
+        # discos empilhados). Agora: pill switcher + sub-stack, cada
+        # seção com scroller próprio (rolagens independentes).
+        sub_stack = Adw.ViewStack()
+        sub_switcher = Adw.ViewSwitcher()
+        sub_switcher.set_stack(sub_stack)
+        sub_switcher.set_policy(Adw.ViewSwitcherPolicy.WIDE)
+        sub_switcher.set_halign(Gtk.Align.CENTER)
+        sub_bar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sub_bar.set_margin_top(4)
+        sub_bar.set_margin_bottom(2)
+        sub_bar.append(sub_switcher)
+        rec_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        rec_box.append(sub_bar)
+        sub_stack.set_vexpand(True)
+        rec_box.append(sub_stack)
+        stack.add_titled(rec_box, 'recursos', _('resources').title())
+        self.sub_stack = sub_stack
+        self.sub_switcher = sub_switcher
+
+        # Visão geral: mini cards com jump (a página é preenchida
+        # em T06; por ora o scroller vazio).
+        ov_scroller, self.ov_page = self._scrolled_page()
+        sub_stack.add_titled(ov_scroller, 'geral', _('overview').title())
+
         # CPU: núcleos reais do sistema + total destacada; modos
         # Total | Cores | Heat; chart fino de frequência média abaixo.
+        cpu_scroller, cpu_page = self._scrolled_page()
+        sub_stack.add_titled(cpu_scroller, 'cpu', 'CPU')
+        self.cpu_page = cpu_page
         ncpu = os.cpu_count() or 32
         self.cpu_chart = Chart(_series(
             [(f'core{i}', hue(i, ncpu), 1.0) for i in range(ncpu)] +
@@ -642,9 +793,11 @@ class MonitorWindow(Adw.ApplicationWindow):
         cpu_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         cpu_box.append(mode_box)
         cpu_box.append(self.freq_chart)
-        page.append(self._card('CPU', self.cpu_chart, extra=cpu_box))
+        cpu_page.append(self._card('CPU', self.cpu_chart, extra=cpu_box))
 
         # Memória: empilhado app/cache/disponível + faixa fina de swap
+        mem_scroller, mem_page = self._scrolled_page()
+        sub_stack.add_titled(mem_scroller, 'mem', _('memory').title())
         self.mem_chart = Chart(_series([
             ('app', (0.45, 0.72, 0.95), 1.4),
             ('cache', (0.51, 0.75, 0.47), 1.4),
@@ -653,7 +806,7 @@ class MonitorWindow(Adw.ApplicationWindow):
         swap_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
         swap_box.set_margin_top(6)
         swap_lbl = Gtk.Box(spacing=8)
-        swap_title = Gtk.Label(label='swap')
+        swap_title = Gtk.Label(label=_('swap'))
         swap_title.add_css_class('dim-label')
         swap_title.set_xalign(0.0)
         self.swap_val_lbl = Gtk.Label(label='—')
@@ -667,9 +820,12 @@ class MonitorWindow(Adw.ApplicationWindow):
         self.swap_bar.set_visible(False)
         swap_box.append(swap_lbl)
         swap_box.append(self.swap_bar)
-        page.append(self._card(_('memory'), self.mem_chart, extra=swap_box))
+        mem_page.append(self._card(_('memory'), self.mem_chart,
+                                   extra=swap_box))
 
         # Rede: rx acima / tx abaixo do zero + seletor de interface
+        net_scroller, net_page = self._scrolled_page()
+        sub_stack.add_titled(net_scroller, 'net', _('network').title())
         self.net_chart = Chart(_series([
             ('rx', (0.45, 0.85, 0.55), 1.6),
             ('tx', (0.95, 0.62, 0.28), 1.6),
@@ -678,7 +834,7 @@ class MonitorWindow(Adw.ApplicationWindow):
         self._net_ifaces = None
         self._net_sel = 'auto'
         net_box = Gtk.Box(spacing=8)
-        net_lbl = Gtk.Label(label='iface')
+        net_lbl = Gtk.Label(label=_('iface'))
         net_lbl.add_css_class('dim-label')
         self.net_selector = Gtk.DropDown(
             model=Gtk.StringList.new(['auto']))
@@ -687,27 +843,35 @@ class MonitorWindow(Adw.ApplicationWindow):
                                   self._on_net_iface_selected)
         net_box.append(net_lbl)
         net_box.append(self.net_selector)
-        page.append(self._card(_('network'), self.net_chart, extra=net_box))
+        net_page.append(self._card(_('network'), self.net_chart,
+                                   extra=net_box))
+
+        # Discos
+        disks_scroller, disks_page = self._scrolled_page()
+        sub_stack.add_titled(disks_scroller, 'disks', _('disks').title())
+        self.disks_group = Adw.PreferencesGroup(title=_('disks'))
+        disks_page.append(self.disks_group)
 
         # GPU: card escondido até o core achar uma (nvidia/amdgpu)
+        gpu_scroller, gpu_page = self._scrolled_page()
+        sub_stack.add_titled(gpu_scroller, 'gpu', 'GPU')
         self.gpu_group = Adw.PreferencesGroup(title='GPU')
         self.gpu_group.set_visible(False)
-        page.append(self.gpu_group)
+        gpu_page.append(self.gpu_group)
         self._gpu_entries = {}
         self._gpu_stop = False
 
         # Temperaturas
+        temps_scroller, temps_page = self._scrolled_page()
+        sub_stack.add_titled(temps_scroller, 'temps',
+                             _('temperatures').title())
         temps_group = Adw.PreferencesGroup(title=_('temperatures'))
         for key, title in (('cpu', 'CPU'), ('ccd1', 'CCD1'),
                            ('ccd2', 'CCD2'), ('igpu', 'iGPU')):
             row = Adw.ActionRow(title=title)
             self._temp_rows[key] = row
             temps_group.add(row)
-        page.append(temps_group)
-
-        # Discos
-        self.disks_group = Adw.PreferencesGroup(title=_('disks'))
-        page.append(self.disks_group)
+        temps_page.append(temps_group)
 
         overlay = Adw.ToastOverlay()
         overlay.set_child(content)
@@ -717,23 +881,124 @@ class MonitorWindow(Adw.ApplicationWindow):
 
         self._stack = stack
         self._build_processes_page(stack)
+        self._build_overview()
         self.start_gpus()
 
         # SYSTEM_MONITOR_TAB=recursos|processos: aba inicial (teste,
         # atalhos, desktop file). Sem env: a última aba usada.
         stack.connect('notify::visible-child-name',
                       lambda *_: self._save_prefs())
+        self.sub_stack.connect('notify::visible-child-name',
+                               lambda *_: self._save_prefs())
         self._load_prefs()
+
+    # ---------------- visão geral (T06) ----------------
+
+    def _build_overview(self):
+        """Mini cards com o valor atual + jump pra cada seção.
+
+        A página 'geral' do sub-nav era um scroller vazio; agora é
+        um grid de cards clicáveis — um por seção, mais um pro tab
+        Processos. Adw.ButtonCard seria o óbvio, mas exige libadwaita
+        1.2 (o Pop!_OS 22.04 tem 1.1.7): Gtk.Button + a classe CSS
+        'card' que o stylesheet do Adw 1.0+ já estiliza.
+        """
+        grid = Gtk.Grid()
+        grid.set_column_spacing(14)
+        grid.set_row_spacing(14)
+        self.ov_cards = {}
+        specs = [('cpu', 'cpu', 'CPU'),
+                 ('mem', 'mem', _('memory').title()),
+                 ('net', 'net', _('network').title()),
+                 ('disks', 'disks', _('disks').title()),
+                 ('gpu', 'gpu', 'GPU'),
+                 ('temps', 'temps', _('temperatures').title()),
+                 ('processes', 'processes', _('processes').title())]
+        for idx, (key, jump, title) in enumerate(specs):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            box.set_margin_top(10)
+            box.set_margin_bottom(10)
+            box.set_margin_start(14)
+            box.set_margin_end(14)
+            title_lbl = Gtk.Label()
+            title_lbl.set_markup(f'<small>{title}</small>')
+            title_lbl.set_xalign(0.0)
+            title_lbl.add_css_class('dim-label')
+            value_lbl = Gtk.Label(label='—')
+            value_lbl.set_xalign(0.0)
+            value_lbl.set_wrap(True)
+            value_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            box.append(title_lbl)
+            box.append(value_lbl)
+            btn = Gtk.Button()
+            btn.set_child(box)
+            btn.add_css_class('card')
+            btn.connect('clicked', self._ov_jump, jump)
+            grid.attach(btn, idx % 2, idx // 2, 1, 1)
+            self.ov_cards[key] = {'card': btn, 'value': value_lbl}
+        self.ov_cards['gpu']['card'].set_visible(False)  # c/ 1º dado
+        self.ov_page.append(grid)
+
+    def _ov_set(self, key, text):
+        lbl = self.ov_cards[key]['value']
+        lbl.set_markup('<b>' + GLib.markup_escape_text(text) + '</b>')
+
+    def _ov_jump(self, _card, jump):
+        if jump == 'processes':
+            self._stack.set_visible_child_name('processos')
+        else:
+            self.sub_stack.set_visible_child_name(jump)
+
+    @staticmethod
+    def _short_gpu(name):
+        for pre in ('NVIDIA GeForce ', 'GeForce '):
+            if name.startswith(pre):
+                return name[len(pre):]
+        return name
+
+    def _update_overview(self, snap):
+        cpu = snap['cpu']
+        freqs = cpu.get('freq_cur') or []
+        avg_ghz = sum(freqs) / len(freqs) / 1000.0 if freqs else 0.0
+        self._ov_set('cpu', f"{cpu['total']:.0f}%"
+                    + (f"  ·  {avg_ghz:.2f} GHz" if freqs else ''))
+        mem = snap['mem']
+        self._ov_set('mem', f"{human_bytes(mem['used'])} / "
+                            f"{human_bytes(mem['total'])}")
+        net = snap['net']
+        rx = sum(d['rx'] for d in net)
+        tx = sum(d['tx'] for d in net)
+        self._ov_set('net', f"↓ {human_bytes(rx)}/s   "
+                            f"↑ {human_bytes(tx)}/s")
+        disks = snap['disks']
+        rd = sum(d.get('read_mbs', 0.0) for d in disks)
+        wr = sum(d.get('write_mbs', 0.0) for d in disks)
+        util = max((d.get('util_pct') or 0.0) for d in disks) if disks \
+            else 0.0
+        self._ov_set('disks', f"↓ {rd:.0f} MB/s   ↑ {wr:.0f} MB/s"
+                    + (f"   ·   {util:.0f}% util" if util else ''))
+        temp = snap['temps'].get('cpu')
+        if temp is not None:
+            self._ov_set('temps', f"{temp:.0f} °C")
 
     # ---------------- menu do header + persistência (T12) ----------------
 
+    def _goto_page(self, page):
+        """Leva a uma sub-seção (garante a aba Recursos) ou a uma aba."""
+        if page in ('recursos', 'processos'):
+            self._stack.set_visible_child_name(page)
+        else:
+            self._stack.set_visible_child_name('recursos')
+            self.sub_stack.set_visible_child_name(page)
+
+    def _on_goto(self, _action, param):
+        target = param.unpack() if param is not None else 'geral'
+        if target in SUB_PAGES or target in ('recursos', 'processos'):
+            self._goto_page(target)
+
     def _on_menu_action(self, action, _param):
         name = action.get_name()
-        if name == 'goto-recursos':
-            self._stack.set_visible_child_name('recursos')
-        elif name == 'goto-processos':
-            self._stack.set_visible_child_name('processos')
-        elif name == 'refresh':
+        if name == 'refresh':
             threading.Thread(target=self._refresh_processes,
                              daemon=True).start()
         elif name == 'about':
@@ -755,6 +1020,7 @@ class MonitorWindow(Adw.ApplicationWindow):
     def _save_prefs(self):
         data = {
             'tab': self._stack.get_visible_child_name(),
+            'sub_page': self.sub_stack.get_visible_child_name(),
             'cpu_mode': next((m for m, b in self._cpu_mode_btns.items()
                               if b.get_active()), 'total'),
             'sort_key': self._sort_key,
@@ -762,6 +1028,11 @@ class MonitorWindow(Adw.ApplicationWindow):
             'tree_mode': self._tree_mode,
             'net_sel': self._net_sel,
         }
+        # tamanho real da janela (0 antes do 1º map — o load ignora)
+        w, h = self.get_width(), self.get_height()
+        if w > 0 and h > 0:
+            data['win_w'] = w
+            data['win_h'] = h
         try:
             path = prefs_path()
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -791,6 +1062,15 @@ class MonitorWindow(Adw.ApplicationWindow):
         tab = os.environ.get('SYSTEM_MONITOR_TAB') or prefs.get('tab')
         if tab in ('recursos', 'processos'):
             self._stack.set_visible_child_name(tab)
+        sub = prefs.get('sub_page')
+        if sub in ('geral', 'cpu', 'mem', 'net', 'disks', 'gpu',
+                   'temps'):
+            self.sub_stack.set_visible_child_name(sub)
+        w = prefs.get('win_w')
+        h = prefs.get('win_h')
+        if (isinstance(w, int) and isinstance(h, int)
+                and w > 200 and h > 200):
+            self.set_default_size(w, h)
         self._rebuild_rows()
 
     def _scrolled_page(self):
@@ -835,16 +1115,17 @@ class MonitorWindow(Adw.ApplicationWindow):
         toolbar.append(self.search_entry)
 
         self.sort_options = ('cpu', 'mem', 'rss', 'name', 'pid')
-        sort_labels = ['CPU %', 'MEM %', 'RSS', 'Nome', 'PID']
+        self._sort_labels = ['CPU %', 'MEM %', 'RSS', 'Nome', 'PID']
         self.sort_dropdown = Gtk.DropDown(
-            model=Gtk.StringList.new(sort_labels))
+            model=Gtk.StringList.new(self._sort_labels),
+            factory=_sort_factory(self))
         self.sort_dropdown.set_selected(0)
         self.sort_dropdown.connect('notify::selected',
                                    self._on_sort_selected)
         toolbar.append(self.sort_dropdown)
 
         self.order_btn = Gtk.Button(label='↓')
-        self.order_btn.set_tooltip_text('ordem')
+        self.order_btn.set_tooltip_text(_('order'))
         self.order_btn.connect('clicked', self._on_order_clicked)
         toolbar.append(self.order_btn)
 
@@ -863,6 +1144,15 @@ class MonitorWindow(Adw.ApplicationWindow):
             self._view_btns[mode] = btn
             view_box.append(btn)
         toolbar.append(view_box)
+
+        # expandir/recolher tudo (só no modo Árvore)
+        self._tree_all_btn = Gtk.Button(
+            icon_name='format-indent-more-symbolic')
+        self._tree_all_btn.set_tooltip_text(_('collapse all'))
+        self._tree_all_btn.set_valign(Gtk.Align.CENTER)
+        self._tree_all_btn.set_visible(False)
+        self._tree_all_btn.connect('clicked', self._on_toggle_all)
+        toolbar.append(self._tree_all_btn)
         page.append(toolbar)
 
         # ColumnView
@@ -952,6 +1242,12 @@ class MonitorWindow(Adw.ApplicationWindow):
     def _sync_order_btn(self):
         self.order_btn.set_label('↓' if self._sort_desc else '↑')
 
+    def _sort_arrow(self, idx):
+        """Sufixo de seta do item idx (a chave ativa mostra a direção)."""
+        if self.sort_options[idx] != self._sort_key:
+            return ''
+        return ' ↓' if self._sort_desc else ' ↑'
+
     def _on_view_mode(self, btn):
         if not btn.get_active():
             return
@@ -959,8 +1255,32 @@ class MonitorWindow(Adw.ApplicationWindow):
             if other is not btn and other.get_active():
                 other.set_active(False)
         self._tree_mode = btn._tree
+        self._tree_all_btn.set_visible(self._tree_mode)
         self._rebuild_rows()
         self._save_prefs()
+
+    def _on_toggle_all(self, _btn):
+        """Expandir/recolher tudo: tem algo recolhido → expande; senão
+        recolhe todo processo que tem filhos (raízes ficam visíveis)."""
+        if self._collapsed:
+            self._collapsed.clear()
+        else:
+            parents = {r.get('ppid', 0) for r in self._all_rows}
+            for r in self._all_rows:
+                if r['pid'] in parents:
+                    self._collapsed.add(r['pid'])
+        self._rebuild_rows()
+
+    def _sync_tree_all_btn(self):
+        """Ícone/tooltip acompanham o estado: algo recolhido? → expande."""
+        if not hasattr(self, '_tree_all_btn'):
+            return
+        collapsed = bool(self._collapsed)
+        self._tree_all_btn.set_icon_name(
+            'format-indent-less-symbolic' if collapsed
+            else 'format-indent-more-symbolic')
+        self._tree_all_btn.set_tooltip_text(
+            _('expand all') if collapsed else _('collapse all'))
 
     def _tree_rows(self, rows):
         """Achata a hierarquia ppid em ordem pai→filho com _depth.
@@ -1160,6 +1480,15 @@ class MonitorWindow(Adw.ApplicationWindow):
         if name == 'Escape':
             self.search_entry.set_text('')
             return True
+        # Ctrl+1..7: sub-seções de Recursos; Ctrl+8: aba Processos
+        if mods == Gdk.ModifierType.CONTROL_MASK and name in \
+                [str(i) for i in range(1, 9)]:
+            idx = int(name) - 1
+            if idx < len(SUB_PAGES):
+                self._goto_page(SUB_PAGES[idx])
+            else:
+                self._goto_page('processos')
+            return True
         return False
 
     def _refresh_processes(self):
@@ -1176,9 +1505,16 @@ class MonitorWindow(Adw.ApplicationWindow):
     def _rebuild_rows(self):
         query = self.search_entry.get_text().lower().strip()
         rows = self._all_rows
+        self._sync_tree_all_btn()
+        if 'processes' in getattr(self, 'ov_cards', {}):
+            self._ov_set('processes',
+                         f'{len(self._all_rows)} {_("n processes")}')
         if query:
+            # nome, cmdline ou PID (substring: '40' acha o 4080)
             rows = [r for r in rows
-                    if query in r['name'].lower() or query in r['cmd'].lower()]
+                    if query in r['name'].lower()
+                    or query in r['cmd'].lower()
+                    or query in str(r['pid'])]
         key = {'pid': lambda r: r['pid'],
                'user': lambda r: r['user'].lower(),
                'cpu': lambda r: r['cpu'],
@@ -1308,6 +1644,10 @@ class MonitorWindow(Adw.ApplicationWindow):
         if not gpus:
             return  # sem GPU suportada: card continua escondido
         self.gpu_group.set_visible(True)
+        self.ov_cards['gpu']['card'].set_visible(True)
+        self._ov_set('gpu', '  ·  '.join(
+            f"{self._short_gpu(g['name'])} {g['util']:.0f}%"
+            for g in gpus))
         for i, g in enumerate(gpus):
             entry = self._gpu_entries.get(i)
             if entry is None:
@@ -1326,8 +1666,17 @@ class MonitorWindow(Adw.ApplicationWindow):
             total = g.get('mem_total') or 0
             entry['bar'].set_fraction(
                 g['mem_used'] / total if total else 0.0)
+            pct = (g['mem_used'] / total * 100.0) if total else 0.0
             entry['vram_lbl'].set_text(
-                f"VRAM {human_bytes(g['mem_used'])} / {human_bytes(total)}")
+                f"VRAM {human_bytes(g['mem_used'])} / "
+                f"{human_bytes(total)}  ·  {pct:.0f}%")
+            pw = g.get('power_w') or 0.0
+            if pw > 0:
+                entry['pchart'].set_visible(True)
+                # escala persegue o pico (mínimo 30 W p/ não colar no zero)
+                entry['peak'] = max(entry['peak'], pw * 1.25, 30.0)
+                entry['pchart'].set_scale(entry['peak'])
+                entry['pchart'].append([pw])
 
     def _make_gpu_entry(self, g):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
@@ -1343,6 +1692,11 @@ class MonitorWindow(Adw.ApplicationWindow):
         head.append(stats)
         chart = Chart(_series([('util', (0.75, 0.55, 0.9), 1.6)]),
                       height=64, fmt=lambda v: f'{v:.0f}', unit='%')
+        # chart de potência (W): nasce escondido, aparece com o 1º
+        # power_w (nvidia sempre tem; amdgpu só nos cards recentes)
+        pchart = Chart(_series([('power', (0.95, 0.62, 0.28), 1.4)]),
+                       height=48, fmt=lambda v: f'{v:.0f}', unit=' W')
+        pchart.set_visible(False)
         vram_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         vram_lbl = Gtk.Label(label='')
         vram_lbl.add_css_class('dim-label')
@@ -1354,8 +1708,10 @@ class MonitorWindow(Adw.ApplicationWindow):
         box.append(head)
         box.append(chart)
         box.append(vram_box)
+        box.append(pchart)
         return {'box': box, 'title': title, 'stats': stats,
-                'chart': chart, 'bar': bar, 'vram_lbl': vram_lbl}
+                'chart': chart, 'bar': bar, 'vram_lbl': vram_lbl,
+                'pchart': pchart, 'peak': 0.0}
 
     # ---------------- stream do watch ----------------
 
@@ -1533,12 +1889,16 @@ class MonitorWindow(Adw.ApplicationWindow):
         # espelhado: rx acima do zero, tx abaixo (valor negativo)
         self.net_chart.append([rx, -tx])
         self.chip_net.set_text(f"↓ {human_bytes(rx)}/s ↑ {human_bytes(tx)}/s")
+        load = snap.get('load') or [0.0, 0.0, 0.0]
+        self.chip_load.set_text(
+            f"{load[0]:.1f} · {human_uptime(snap.get('uptime') or 0)}")
 
         for key, row in self._temp_rows.items():
             val = snap['temps'].get(key)
             row.set_subtitle(f'{val:.1f} °C' if val is not None else '—')
 
         self._update_disks(snap['disks'])
+        self._update_overview(snap)
         return False
 
     def _update_disks(self, disks):
@@ -1590,6 +1950,7 @@ class MonitorWindow(Adw.ApplicationWindow):
         self._watch_stop = True
         if self._watch_proc and self._watch_proc.poll() is None:
             self._watch_proc.terminate()
+        self._save_prefs()  # tamanho + sub-page da última sessão
         super().do_destroy()
 
 

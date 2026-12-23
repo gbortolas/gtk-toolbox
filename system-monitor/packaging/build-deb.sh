@@ -36,6 +36,27 @@ install -m 0644 "$HERE/data/icons/system-monitor.svg" \
 cat > "$PKG/usr/share/doc/system-monitor/changelog" <<EOF
 system-monitor ($VERSION) jammy; urgency=medium
 
+  * 1.2 — página de visão geral com 7 cartões clicáveis (CPU,
+    memória, rede, discos, GPU, temperaturas, processos); sub-nav
+    de Recursos em pílulas (geral/cpu/mem/net/disks/gpu/temps),
+    cada seção com rolagem própria.
+  * Navegação: Ctrl+1..7 pulam entre sub-páginas, Ctrl+8 vai a
+    Processos; menu "Ir para…" com ação parameterizada win.goto.
+  * Persistência: sub-página, modo de visualização e tamanho da
+    janela sobrevivem ao fechar (config.json + do_destroy).
+  * Processos: busca também por PID (substring), botão de
+    expandir/recolher tudo na árvore (ícone acompanha o estado),
+    seta de ordem desenhada no item ativo do dropdown via factory
+    (model estável — set_model no meio do notify corria segfault).
+  * CPU heat: hover mostra o núcleo sob a faixa com valor atual e
+    mín/máx do histórico; tooltip destacado no crosshair.
+  * GPU: chart de potência (W) com escala que persegue o pico e %
+    na barra de VRAM; amdgpu lê power1_average (mW → W).
+  * Header: chip de load average + uptime (human_uptime).
+  * Tema claro/escuro nos charts: grade, rótulos e tooltips
+    seguem o Adw.StyleManager e repintam na troca.
+  * i18n: auditoria do catálogo pt-BR (menu Sobre, tooltips da
+    árvore/iface/ordem, contador de processos).
   * 1.1 — schema 1 no watch/sample: frequência por núcleo (freq_cur/
     freq_max), buffers/cached da memória, temps NVMe indexadas,
     read_mbs/write_mbs/util_pct por disco, filtro de interfaces de

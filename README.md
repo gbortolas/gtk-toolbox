@@ -10,10 +10,11 @@ e **system-monitor**.
 ## system-monitor
 
 Monitor de sistema para GNOME/Pop!_OS **sem extensão do shell**: gráficos em
-tempo real de CPU (por núcleo + total + frequência), memória empilhada
-(app/cache/disponível + swap), rede espelhada (rx/tx) por interface, discos
-com I/O e %util, **GPUs NVIDIA/AMD**, temperaturas e processos com **árvore
-hierárquica**, detalhes, menu de contexto e **kill com confirmação**.
+tempo real de CPU (por núcleo + total + frequência + heat map), memória
+empilhada (app/cache/disponível + swap), rede espelhada (rx/tx) por
+interface, discos com I/O e %util, **GPUs NVIDIA/AMD** com potência e VRAM,
+temperaturas e processos com **árvore hierárquica**, detalhes, menu de
+contexto e **kill com confirmação**.
 
 Toda a lógica vive num CLI Python único (`system-monitor`, stdlib pura) que
 lê `/proc` e `/sys`; a interface GTK4/libadwaita é só uma cara e conversa com
@@ -21,8 +22,8 @@ ele via `watch --json` (stream de 1 linha JSON/s), `processes --json`,
 `details PID` e `kill`.
 
 <p align="center">
-  <img src="system-monitor/docs/screenshot-1.1-recursos.png" alt="System Monitor 1.1 — Recursos" width="640">
-  <img src="system-monitor/docs/screenshot-1.1-processos.png" alt="System Monitor 1.1 — Processos" width="640">
+  <img src="system-monitor/docs/screenshot-1.2-recursos.png" alt="System Monitor 1.2 — Recursos" width="640">
+  <img src="system-monitor/docs/screenshot-1.2-processos.png" alt="System Monitor 1.2 — Processos" width="640">
 </p>
 
 ## Instalação (um jeito só: o .deb)
@@ -33,7 +34,7 @@ Sem postinst: o monitor não tem serviço nem timer, é sob demanda.
 ```bash
 # builds (precisa só de dpkg-deb; appstreamcli valida o metainfo se existir):
 make deb-monitor    # gera dist/system-monitor_<versão>_all.deb
-make test-monitor   # 95 testes unittest + checagem de sintaxe do build
+make test-monitor   # 116 testes unittest + checagem de sintaxe do build
 ```
 
 Dependências: `python3`, `python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`. A
@@ -44,20 +45,26 @@ e roda em qualquer python3.
 
 **Pela interface** (menu de aplicações → *System Monitor*):
 
-- **Recursos**: CPU com modos **Total | Cores | Heat** (faixas por núcleo)
-  + chart de frequência média; memória empilhada app/cache/disponível com
-  faixa de swap; rede espelhada rx/tx com seletor de interface; GPU
-  (nvidia-smi → amdgpu sysfs); temperaturas (k10temp + NVMe); discos com
-  chart de I/O, %util e barra de uso. Chips de status no header (CPU/RAM/
-  rede) e menu com abas, atualizar e sobre.
+- **Recursos**: sub-nav em pílulas por seção — **Visão geral** (cartões
+  clicáveis), CPU com modos **Total | Cores | Heat** (hover mostra o núcleo
+  com mín/máx) + chart de frequência; memória empilhada app/cache/
+  disponível com faixa de swap; rede espelhada rx/tx com seletor de
+  interface; GPU (nvidia-smi → amdgpu sysfs) com chart de potência e % de
+  VRAM; temperaturas (k10temp + NVMe); discos com chart de I/O, %util e
+  barra de uso. Chips de status no header (CPU/RAM/rede/loadavg+uptime),
+  menu com abas, atualizar e sobre. Atalhos `Ctrl+1..7` pulam entre
+  sub-páginas, `Ctrl+8` vai a Processos.
 - **Processos**: ColumnView com PID, usuário, CPU%, MEM%, RSS, STATE e
-  nome; busca por nome/cmd (`/`), ordenação (CPU/MEM/RSS/Nome/PID, ↑/↓),
-  **modo Árvore** (hierarquia ppid com colapsar/expandir), menu de
-  contexto (detalhes, matar, KILL, copiar PID/cmdline), duplo clique abre
-  a janela de detalhes, atalhos `Delete` (mata) e `F5` (atualiza).
-- **Persistência**: aba, modo de CPU, ordenação, árvore e interface
-  escolhida voltam na próxima abertura
+  nome; busca por nome/cmd/**PID** (`/`), ordenação (CPU/MEM/RSS/Nome/PID,
+  seta no item ativo), **modo Árvore** (hierarquia ppid, colapsar/expandir
+  por ramo ou tudo de uma vez), menu de contexto (detalhes, matar, KILL,
+  copiar PID/cmdline), duplo clique abre a janela de detalhes, atalhos
+  `Delete` (mata) e `F5` (atualiza).
+- **Persistência**: sub-página, aba, modo de CPU, ordenação, árvore,
+  interface e **tamanho da janela** voltam na próxima abertura
   (`~/.config/system-monitor/config.json`).
+- **Tema**: charts seguem o tema claro/escuro do sistema (grade, rótulos e
+  tooltips repintam na troca).
 
 **Pelo CLI**:
 

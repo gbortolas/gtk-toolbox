@@ -169,13 +169,27 @@ class ReaderTests(unittest.TestCase):
         (dev / 'mem_info_vram_used').write_text('1234567890\n')
         (dev / 'mem_info_vram_total').write_text('8589934592\n')
         (dev / 'hwmon' / 'hwmon0' / 'temp1_input').write_text('48500\n')
+        (dev / 'hwmon' / 'hwmon0' / 'power1_average').write_text('62300\n')
         gpus = sm.read_gpu_amdgpu(str(self.tmp / 'sys'))
         self.assertEqual(len(gpus), 1)
         g = gpus[0]
         self.assertEqual(g['util'], 23.0)
         self.assertEqual(g['mem_total'], 8589934592.0)
         self.assertEqual(g['temp'], 48.5)
+        self.assertEqual(g['power_w'], 62.3)  # T07: mW → W
         self.assertEqual(g['driver'], 'amdgpu')
+
+    def test_read_gpu_amdgpu_sem_power(self):
+        # card antigo sem power1_average: chave omitida (não 0.0)
+        dev = self.tmp / 'sys' / 'class' / 'drm' / 'card1' / 'device'
+        (dev / 'hwmon' / 'hwmon0').mkdir(parents=True)
+        (dev / 'gpu_busy_percent').write_text('5\n')
+        (dev / 'mem_info_vram_used').write_text('1\n')
+        (dev / 'mem_info_vram_total').write_text('2\n')
+        (dev / 'hwmon' / 'hwmon0' / 'temp1_input').write_text('40000\n')
+        gpus = sm.read_gpu_amdgpu(str(self.tmp / 'sys'))
+        g = next(g for g in gpus if g['name'] == 'GPU 1 (amdgpu)')
+        self.assertNotIn('power_w', g)
 
     def test_read_gpus_prefers_nvidia(self):
         orig = sm.subprocess.run

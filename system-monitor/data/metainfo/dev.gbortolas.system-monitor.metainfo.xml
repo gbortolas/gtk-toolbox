@@ -8,11 +8,16 @@
   <summary xml:lang="pt_BR">Monitor de sistema para GNOME sem extensão do shell</summary>
   <description>
     <p>
-      Monitor de CPU (por núcleo + total + frequência), memória
-      (app/cache/disponível + swap), rede espelhada por interface,
-      discos com I/O e %util, GPUs (NVIDIA e AMD), temperaturas e
-      processos com árvore hierárquica, detalhes, menu de contexto e
-      kill com confirmação.
+      Monitor de CPU (por núcleo + total + frequência + heat map),
+      memória (app/cache/disponível + swap), rede espelhada por
+      interface, discos com I/O e %util, GPUs (NVIDIA e AMD) com
+      potência e VRAM, temperaturas e processos com árvore
+      hierárquica, detalhes, menu de contexto e kill com confirmação.
+    </p>
+    <p>
+      Página de visão geral com cartões clicáveis, sub-navegação por
+      seção (Ctrl+1..7), busca por nome/PID, temas claro/escuro e a
+      janela lembra página, modo e tamanho ao reabrir.
     </p>
     <p>
       Toda a lógica vive num CLI Python único (system-monitor) que lê
@@ -35,15 +40,16 @@
   </provides>
   <screenshots>
     <screenshot type="default">
-      <caption>Recursos: CPU, memória, rede, GPU, temperaturas e discos</caption>
-      <image>https://raw.githubusercontent.com/gbortolas/gtk-toolbox/main/system-monitor/docs/screenshot-1.1-recursos.png</image>
+      <caption>Recursos: visão geral com cartões clicáveis e sub-nav por seção</caption>
+      <image>https://raw.githubusercontent.com/gbortolas/gtk-toolbox/main/system-monitor/docs/screenshot-1.2-recursos.png</image>
     </screenshot>
     <screenshot>
-      <caption>Processos: árvore, busca, ordenação e kill</caption>
-      <image>https://raw.githubusercontent.com/gbortolas/gtk-toolbox/main/system-monitor/docs/screenshot-1.1-processos.png</image>
+      <caption>Processos: árvore com expandir/recolher tudo, busca por PID e kill</caption>
+      <image>https://raw.githubusercontent.com/gbortolas/gtk-toolbox/main/system-monitor/docs/screenshot-1.2-processos.png</image>
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.0" date="2026-12-23"/>
     <release version="1.1.0" date="2026-12-23"/>
     <release version="1.0.0" date="2026-12-23"/>
   </releases>
