@@ -36,21 +36,28 @@ install -m 0644 "$HERE/data/icons/system-monitor.svg" \
 cat > "$PKG/usr/share/doc/system-monitor/changelog" <<EOF
 system-monitor ($VERSION) jammy; urgency=medium
 
-  * Core CLI Python único (stdlib pura): sample, watch (stream de 1
-    linha JSON/s), processes (CPU% por delta de /proc), kill --signal.
-  * UI GTK4 + libadwaita: aba Recursos com gráficos cairo (CPU por
-    core, RAM, rede), cards de CPU/memória/rede/temperaturas/discos e
-    aba Processos com ColumnView, busca, ordenação e kill com
-    confirmação.
-  * Adw 1.1.7 (Pop!_OS 22.04) não tem NENHUM dialog (Adw.MessageDialog
-    exige 1.2, AlertDialog 1.4): o kill usa o Gtk.MessageDialog do
-    GTK 4.6 com o heading no message area (sem set_text no 4.6).
-  * UI força GSK_RENDERER=cairo por padrão (labels do renderer GL do
-    GTK 4.6 + DRI3 somem no glyph atlas).
-  * ColumnView do 4.6: colunas com largura fixa (natural width dos
-    cmdlines ia a 34 mil px), botão de kill sem foco (rebuild rolava o
-    item focado pra tela) e célula 40x40.
-  * AppStream metainfo + changelog.
+  * 1.1 — schema 1 no watch/sample: frequência por núcleo (freq_cur/
+    freq_max), buffers/cached da memória, temps NVMe indexadas,
+    read_mbs/write_mbs/util_pct por disco, filtro de interfaces de
+    rede ruidosas (lo/veth/br-*/docker/…) e processes --order.
+  * Chart 2.0: eixo Y com formatação por chart, easing de escala,
+    curva Catmull-Rom, gradiente, crosshair com tooltip no hover,
+    modos stacked (memória) e mirror (rede rx/tx em torno do zero).
+  * CPU: núcleos reais + modos Total|Cores|Heat + chart de frequência.
+  * Memória empilhada app/cache/disponível + faixa de swap.
+  * Rede espelhada com seletor de interface; discos com chart de I/O,
+    %util e barra de uso; card de GPU (nvidia-smi → amdgpu sysfs).
+  * Processos: coluna STATE, ordem estável por PID, seleção
+    preservada, menu de contexto (matar/KILL/copiar PID e cmdline),
+    atalhos (/, Delete, F5, Esc), janela de detalhes (details PID),
+    árvore hierárquica por ppid com colapsar/expandir.
+  * App: guard de janela única no activate, menu GMenu, AboutDialog,
+    chips de status no headerbar e persistência em
+    ~/.config/system-monitor/config.json (aba, modo, ordenação…).
+  * Robustez: supervisor do pipe watch com reconexão e backoff,
+    badge "sem dados" e StatusPage com retry quando o CLI some.
+  * 1.0 — core CLI stdlib (sample/watch/processes/kill), UI GTK4 +
+    libadwaita com gráficos cairo, ColumnView com kill confirmado.
 
  -- gbortolas <gbortolas@users.noreply.github.com>  $(date -R)
 EOF
@@ -67,11 +74,12 @@ Depends: python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1
 Maintainer: gbortolas <gbortolas@users.noreply.github.com>
 Homepage: https://github.com/gbortolas/gtk-toolbox
 Description: Monitor de sistema para GNOME sem extensão do shell
- Gráficos em tempo real de CPU (por core), memória, rede e discos,
- temperaturas e lista de processos com filtro, ordenação e kill
- com confirmação. Toda a leitura (/proc, /sys) vive no CLI
- system-monitor; a interface GTK4/libadwaita conversa com ele via
- watch --json. Nenhum código roda dentro do gnome-shell.
+ Gráficos em tempo real de CPU (por núcleo + frequência), memória
+ empilhada com swap, rede espelhada por interface, discos com I/O e
+ %util, GPUs NVIDIA/AMD, temperaturas e processos com árvore,
+ detalhes e kill confirmado. Toda a leitura (/proc, /sys) vive no
+ CLI system-monitor; a interface GTK4/libadwaita conversa com ele
+ via watch --json. Nenhum código roda dentro do gnome-shell.
 EOF
 
 # ---- ícone de sistema (atualiza o cache de ícones, sem bloquear) ----

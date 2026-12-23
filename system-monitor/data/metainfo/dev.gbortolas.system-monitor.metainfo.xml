@@ -8,18 +8,23 @@
   <summary xml:lang="pt_BR">Monitor de sistema para GNOME sem extensão do shell</summary>
   <description>
     <p>
-      Monitor de CPU (por core + total), memória e swap, rede, discos e
-      temperaturas com gráficos em tempo real, além de lista de processos
-      com filtro, ordenação e kill com confirmação.
+      Monitor de CPU (por núcleo + total + frequência), memória
+      (app/cache/disponível + swap), rede espelhada por interface,
+      discos com I/O e %util, GPUs (NVIDIA e AMD), temperaturas e
+      processos com árvore hierárquica, detalhes, menu de contexto e
+      kill com confirmação.
     </p>
     <p>
       Toda a lógica vive num CLI Python único (system-monitor) que lê
       /proc e /sys; a interface GTK4/libadwaita é só uma cara e conversa com
       o CLI via watch --json (stream de 1 linha JSON por segundo),
-      processes --json e kill. Nenhum código roda dentro do
+      processes --json, details e kill. Nenhum código roda dentro do
       gnome-shell — o desktop não trava por causa do monitor.
     </p>
   </description>
+  <launchable type="desktop-id">system-monitor-ui.desktop</launchable>
+  <url type="homepage">https://github.com/gbortolas/gtk-toolbox</url>
+  <update_contact>gbortolas@users.noreply.github.com</update_contact>
   <categories>
     <category>Utility</category>
     <category>System</category>
@@ -28,10 +33,18 @@
     <binary>system-monitor</binary>
     <binary>system-monitor-ui</binary>
   </provides>
-  <launchable type="desktop-id">system-monitor-ui.desktop</launchable>
-  <url type="homepage">https://github.com/gbortolas/gtk-toolbox</url>
-  <update_contact>gbortolas@users.noreply.github.com</update_contact>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Recursos: CPU, memória, rede, GPU, temperaturas e discos</caption>
+      <image>https://raw.githubusercontent.com/gbortolas/gtk-toolbox/main/system-monitor/docs/screenshot-1.1-recursos.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Processos: árvore, busca, ordenação e kill</caption>
+      <image>https://raw.githubusercontent.com/gbortolas/gtk-toolbox/main/system-monitor/docs/screenshot-1.1-processos.png</image>
+    </screenshot>
+  </screenshots>
   <releases>
+    <release version="1.1.0" date="2026-12-23"/>
     <release version="1.0.0" date="2026-12-23"/>
   </releases>
 </component>

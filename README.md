@@ -10,14 +10,20 @@ e **system-monitor**.
 ## system-monitor
 
 Monitor de sistema para GNOME/Pop!_OS **sem extensão do shell**: gráficos em
-tempo real de CPU (por core + total), memória/swap, rede e discos,
-temperaturas e uma lista de processos com filtro, ordenação e **kill com
-confirmação**.
+tempo real de CPU (por núcleo + total + frequência), memória empilhada
+(app/cache/disponível + swap), rede espelhada (rx/tx) por interface, discos
+com I/O e %util, **GPUs NVIDIA/AMD**, temperaturas e processos com **árvore
+hierárquica**, detalhes, menu de contexto e **kill com confirmação**.
 
 Toda a lógica vive num CLI Python único (`system-monitor`, stdlib pura) que
 lê `/proc` e `/sys`; a interface GTK4/libadwaita é só uma cara e conversa com
-ele via `watch --json` (stream de 1 linha JSON/s), `processes --json` e
-`kill`.
+ele via `watch --json` (stream de 1 linha JSON/s), `processes --json`,
+`details PID` e `kill`.
+
+<p align="center">
+  <img src="system-monitor/docs/screenshot-1.1-recursos.png" alt="System Monitor 1.1 — Recursos" width="640">
+  <img src="system-monitor/docs/screenshot-1.1-processos.png" alt="System Monitor 1.1 — Processos" width="640">
+</p>
 
 ## Instalação (um jeito só: o .deb)
 
@@ -27,7 +33,7 @@ Sem postinst: o monitor não tem serviço nem timer, é sob demanda.
 ```bash
 # builds (precisa só de dpkg-deb; appstreamcli valida o metainfo se existir):
 make deb-monitor    # gera dist/system-monitor_<versão>_all.deb
-make test-monitor   # 36 testes unittest + checagem de sintaxe do build
+make test-monitor   # 95 testes unittest + checagem de sintaxe do build
 ```
 
 Dependências: `python3`, `python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`. A
@@ -38,20 +44,30 @@ e roda em qualquer python3.
 
 **Pela interface** (menu de aplicações → *System Monitor*):
 
-- **Recursos**: gráfico de CPU (32 linhas de cores + total destacado),
-  memória e swap, rede (rx/tx por interface), temperaturas (k10temp +
-  amdgpu) e discos (uso + read/write).
-- **Processos**: ColumnView com PID, usuário, CPU%, MEM%, RSS e nome;
-  busca por nome/cmd, ordenação (CPU/MEM/RSS/Nome/PID, ↑/↓) e **kill** com
-  diálogo de confirmação e toast do resultado.
+- **Recursos**: CPU com modos **Total | Cores | Heat** (faixas por núcleo)
+  + chart de frequência média; memória empilhada app/cache/disponível com
+  faixa de swap; rede espelhada rx/tx com seletor de interface; GPU
+  (nvidia-smi → amdgpu sysfs); temperaturas (k10temp + NVMe); discos com
+  chart de I/O, %util e barra de uso. Chips de status no header (CPU/RAM/
+  rede) e menu com abas, atualizar e sobre.
+- **Processos**: ColumnView com PID, usuário, CPU%, MEM%, RSS, STATE e
+  nome; busca por nome/cmd (`/`), ordenação (CPU/MEM/RSS/Nome/PID, ↑/↓),
+  **modo Árvore** (hierarquia ppid com colapsar/expandir), menu de
+  contexto (detalhes, matar, KILL, copiar PID/cmdline), duplo clique abre
+  a janela de detalhes, atalhos `Delete` (mata) e `F5` (atualiza).
+- **Persistência**: aba, modo de CPU, ordenação, árvore e interface
+  escolhida voltam na próxima abertura
+  (`~/.config/system-monitor/config.json`).
 
 **Pelo CLI**:
 
 | Comando | O que faz |
 |---|---|
-| `system-monitor sample [--json]` | um snapshot (duas leituras p/ deltas) |
-| `system-monitor watch [--json] [--count N]` | stream de snapshots (1 linha/s) |
-| `system-monitor processes [--json] [--interval S]` | lista de processos |
+| `system-monitor sample [--json] [--all-ifaces]` | um snapshot (duas leituras p/ deltas) |
+| `system-monitor watch [--json] [--count N] [--all-ifaces]` | stream de snapshots (1 linha/s) |
+| `system-monitor processes [--json] [--interval S] [--order asc\|desc]` | lista de processos |
+| `system-monitor details PID [--json]` | exe, cwd, cmdline, threads, I/O, início |
+| `system-monitor gpu [--json]` | GPUs (nvidia-smi → amdgpu sysfs) |
 | `system-monitor kill PID [--signal TERM\|KILL\|INT\|HUP] [--json]` | envia sinal a um processo |
 | `system-monitor version` | imprime a versão |
 
@@ -80,6 +96,20 @@ e roda em qualquer python3.
   dialog (MessageDialog=1.2, AlertDialog=1.4). Fix: `Gtk.MessageDialog`
   do GTK 4.6, com o heading appended no message area (o 4.6 também não
   tem `set_text`).
+- **Seleção piscando a cada rebuild de 2.6 s**: o `SingleSelection` com
+  autoselect realçava a 1ª linha em todo rebuild. Fix:
+  `set_autoselect(False)` (seleção só quando clicada) + rebuild
+  re-seleciona pelo PID e faz `unselect_all` antes do `remove_all`
+  (o autoselect senão relê a linha 0).
+- **`GLib.get_user_config_dir()` ignora `XDG_CONFIG_HOME`**: o PyGObject
+  cacheia; a persistência lê o env na hora (senão os testes de
+  isolação vazam config entre janelas).
+- **Lista dançando com CPU% empatada**: sort estável precisa de
+  desempate determinístico — as linhas são pré-ordenadas por PID antes
+  do sort pela chave.
+- **Árvore sumindo processo** (ppid trocado num restart → ciclo sem
+  raiz): o flatten visita os membros de ciclo detectados por cadeia de
+  pais; colapsado corta os filhos mas a linha fica com ▸.
 
 ### wallpaper-slideshow
 

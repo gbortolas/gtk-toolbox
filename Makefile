@@ -13,7 +13,7 @@ test:
 # ---- system-monitor ----
 
 deb-monitor:
-	./system-monitor/packaging/build-deb.sh 1.0.0
+	./system-monitor/packaging/build-deb.sh 1.1.0
 
 test-monitor:
 	cd system-monitor && /usr/bin/python3 -m unittest discover -s tests -v

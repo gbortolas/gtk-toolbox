@@ -162,6 +162,47 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(rates[100]['io_read'], (9216 - 4096) / 0.5)
 
 
+    def test_read_gpu_amdgpu_fixture(self):
+        dev = self.tmp / 'sys' / 'class' / 'drm' / 'card0' / 'device'
+        (dev / 'hwmon' / 'hwmon0').mkdir(parents=True)
+        (dev / 'gpu_busy_percent').write_text('23\n')
+        (dev / 'mem_info_vram_used').write_text('1234567890\n')
+        (dev / 'mem_info_vram_total').write_text('8589934592\n')
+        (dev / 'hwmon' / 'hwmon0' / 'temp1_input').write_text('48500\n')
+        gpus = sm.read_gpu_amdgpu(str(self.tmp / 'sys'))
+        self.assertEqual(len(gpus), 1)
+        g = gpus[0]
+        self.assertEqual(g['util'], 23.0)
+        self.assertEqual(g['mem_total'], 8589934592.0)
+        self.assertEqual(g['temp'], 48.5)
+        self.assertEqual(g['driver'], 'amdgpu')
+
+    def test_read_gpus_prefers_nvidia(self):
+        orig = sm.subprocess.run
+        sm.subprocess.run = lambda *a, **kw: type('R', (), {
+            'returncode': 0,
+            'stdout': 'Fake GPU, 42, 1024, 8192, 55, 12.3\n'})()
+        self.addCleanup(setattr, sm.subprocess, 'run', orig)
+        gpus = sm.read_gpus()
+        self.assertEqual(len(gpus), 1)
+        self.assertEqual(gpus[0]['name'], 'Fake GPU')
+        self.assertEqual(gpus[0]['util'], 42.0)
+        self.assertEqual(gpus[0]['mem_used'], 1024 * 1024 ** 2)
+        self.assertEqual(gpus[0]['power_w'], 12.3)
+
+    def test_meminfo_buffers_cached(self):
+        (self.tmp / 'proc' / 'meminfo').write_text(
+            'MemTotal: 100000 kB\n'
+            'MemFree: 10000 kB\n'
+            'MemAvailable: 40000 kB\n'
+            'Buffers: 2048 kB\n'
+            'Cached: 8192 kB\n'
+            'SReclaimable: 1024 kB\n')
+        mem = sm.read_meminfo(str(self.tmp / 'proc'))
+        self.assertEqual(mem['buffers'], 2048 * 1024)
+        self.assertEqual(mem['cached'], (8192 + 1024) * 1024)
+
+
 class SamplerLineTests(unittest.TestCase):
     def test_line_deltas_and_disks(self):
         tmp = Path(tempfile.mkdtemp())
@@ -173,7 +214,7 @@ class SamplerLineTests(unittest.TestCase):
         (proc / 'loadavg').write_text('1.5 1.0 0.5 1/2955 765664\n')
         (proc / 'uptime').write_text('47523.10 100000.0\n')
         (proc / 'diskstats').write_text(
-            ' 8 1 sda1 100 0 1000 50 200 0 2000 60 0 0 0 0 0 0\n')
+            ' 8 1 sda1 100 0 1000 50 200 0 2000 60 0 500 600\n')
         (proc / 'mounts').write_text('/dev/sda1 / ext4 rw 0 0\n')
         (proc / 'net').mkdir()
         (proc / 'net' / 'dev').write_text(
@@ -183,12 +224,13 @@ class SamplerLineTests(unittest.TestCase):
         prev = sampler.read()
         (proc / 'stat').write_text(STAT_CPU_V2)
         (proc / 'diskstats').write_text(
-            ' 8 1 sda1 150 0 1050 50 300 0 2100 60 0 0 0 0 0 0\n')
+            ' 8 1 sda1 150 0 1050 50 300 0 2100 60 0 1000 1100\n')
         (proc / 'net' / 'dev').write_text(
             'Inter-|   Receive\n face |bytes x\n'
             '  eth0: 6000 0 0 0 0 0 0 0 15000 0 0 0 0 0 0 0\n')
         cur = sampler.read()
         line = sampler.line(prev, cur, 1.0)
+        self.assertEqual(line['schema'], 1)
         self.assertEqual(line['cpu']['total'], 37.5)
         self.assertEqual(line['cpu']['cores'], [37.5, 37.5])
         self.assertEqual(line['mem']['used'], 60000 * 1024)
@@ -196,9 +238,63 @@ class SamplerLineTests(unittest.TestCase):
         self.assertEqual(line['net'][0]['rx'], 5000.0)
         disk = line['disks'][0]
         self.assertEqual(disk['dev'], 'sda1')
-        self.assertEqual(disk['read'], 50 * 512)
-        self.assertEqual(disk['write'], 100 * 512)
+        self.assertEqual(disk['read_mbs'], round(50 * 512 / 1024 / 1024, 2))
+        self.assertEqual(disk['write_mbs'], round(100 * 512 / 1024 / 1024, 2))
+        self.assertEqual(disk['util_pct'], 50.0)  # 500 ms de I/O em 1 s
         self.assertGreater(disk['total'], 0)
+
+    def test_line_freqs_and_nvme(self):
+        tmp = Path(tempfile.mkdtemp())
+        proc = tmp / 'proc'
+        proc.mkdir()
+        (proc / 'stat').write_text(STAT_CPU_V1)
+        (proc / 'meminfo').write_text('MemTotal: 100000 kB\n'
+                                      'MemAvailable: 40000 kB\n')
+        (proc / 'loadavg').write_text('1.5 1.0 0.5 1/2955 765664\n')
+        (proc / 'uptime').write_text('47523.10 100000.0\n')
+        (proc / 'diskstats').write_text('')
+        (proc / 'mounts').write_text('')
+        (proc / 'net').mkdir()
+        (proc / 'net' / 'dev').write_text(
+            'Inter-|   Receive\n face |bytes x\n')
+        cpu_dir = tmp / 'sys' / 'devices' / 'system' / 'cpu'
+        for name, cur, mx in (('cpu0', 3300000, 5000000),
+                              ('cpu1', 4400000, 5000000)):
+            freq = cpu_dir / name / 'cpufreq'
+            freq.mkdir(parents=True)
+            (freq / 'scaling_cur_freq').write_text(str(cur) + '\n')
+            (freq / 'cpuinfo_max_freq').write_text(str(mx) + '\n')
+        nvme = tmp / 'sys' / 'class' / 'hwmon' / 'hwmon0'
+        nvme.mkdir(parents=True)
+        (nvme / 'name').write_text('nvme\n')
+        (nvme / 'temp1_input').write_text('42900\n')
+        sampler = sm.Sampler(root=str(proc), sysroot=str(tmp / 'sys'))
+        line = sampler.line(sampler.read(), sampler.read(), 1.0)
+        self.assertEqual(line['cpu']['freq_cur'], [3300.0, 4400.0])
+        self.assertEqual(line['cpu']['freq_max'], [5000.0, 5000.0])
+        self.assertEqual(line['nvme'], [['nvme0', 42.9]])
+
+    def test_net_delta_noise_filter(self):
+        prev = {'eth0': (0, 0), 'lo': (0, 0), 'docker0': (0, 0),
+                'veth123': (0, 0), 'virbr0': (0, 0), 'wlp9s0': (0, 0)}
+        cur = {'eth0': (5000, 2000), 'lo': (9000, 9000),
+               'docker0': (7000, 7000), 'veth123': (3000, 3000),
+               'virbr0': (1000, 1000), 'wlp9s0': (4000, 1000)}
+        filtered = {d['iface'] for d in sm.net_delta(prev, cur, 1.0)}
+        self.assertEqual(filtered, {'eth0', 'wlp9s0'})
+        everything = {d['iface'] for d in
+                      sm.net_delta(prev, cur, 1.0, all_ifaces=True)}
+        self.assertEqual(everything, set(prev))
+
+    def test_disk_delta_util_and_rate(self):
+        prev = {'sda1': (1000, 2000, 500)}
+        cur = {'sda1': (2024, 3024, 1300), 'sdb': (0, 0, 0)}
+        rows = sm.disk_delta(prev, cur, 2.0)
+        self.assertEqual(len(rows), 1)  # sdb não tem prev
+        d = rows[0]
+        self.assertEqual(d['read_mbs'], round(1024 * 512 / 2 / 1024 / 1024, 2))
+        self.assertEqual(d['write_mbs'], round(1024 * 512 / 2 / 1024 / 1024, 2))
+        self.assertEqual(d['util_pct'], 40.0)  # 800 ms de I/O em 2 s
 
 
 class RealMachineTests(unittest.TestCase):
@@ -218,6 +314,18 @@ class RealMachineTests(unittest.TestCase):
         self.assertTrue(row['name'])
         self.assertGreaterEqual(row['cpu'], 0.0)
         self.assertGreater(row['rss'], 0)
+
+    def test_details_own_pid(self):
+        det = sm.read_process_details(os.getpid())
+        self.assertIsNotNone(det)
+        self.assertEqual(det['pid'], os.getpid())
+        self.assertTrue(det['name'])
+        self.assertTrue(det['cmd'])
+        self.assertGreater(det['rss'], 0)
+        self.assertIn(det['state'], 'SDRZTItX')
+
+    def test_details_gone(self):
+        self.assertIsNone(sm.read_process_details(99999999))
 
     def test_kill_child(self):
         child = subprocess.Popen(['sleep', '30'])
@@ -243,6 +351,29 @@ class CliTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout
 
+    def test_details_json_cli(self):
+        det = json.loads(self.run_cli('details', str(os.getpid()),
+                                      '--json'))
+        self.assertEqual(det['pid'], os.getpid())
+        for key in ('ppid', 'user', 'state', 'cmd', 'exe', 'cwd',
+                    'threads', 'rss', 'vsz', 'io'):
+            self.assertIn(key, det)
+
+    def test_details_gone_cli(self):
+        proc = subprocess.run([sys.executable, str(CLI_PATH), 'details',
+                               '99999999', '--json'],
+                              capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(json.loads(proc.stdout)['error'],
+                         'no such process')
+
+    def test_gpu_json(self):
+        gpus = json.loads(self.run_cli('gpu', '--json'))
+        self.assertIsInstance(gpus, list)
+        for g in gpus:
+            self.assertIn('util', g)
+            self.assertIn('mem_total', g)
+
     def test_version(self):
         self.assertEqual(self.run_cli('version').strip(), sm.VERSION)
 
@@ -266,6 +397,25 @@ class CliTests(unittest.TestCase):
         self.assertIn(os.getpid(), [r['pid'] for r in rows])
         cpus = [r['cpu'] for r in rows]
         self.assertEqual(cpus, sorted(cpus, reverse=True))
+
+    def test_processes_order_asc(self):
+        rows = json.loads(self.run_cli('processes', '--json',
+                                       '--interval', '0.1',
+                                       '--sort', 'pid', '--order', 'asc'))
+        pids = [r['pid'] for r in rows]
+        self.assertEqual(pids, sorted(pids))
+
+    def test_sample_json_schema_1(self):
+        snap = json.loads(self.run_cli('sample', '--json', '--interval', '0.1'))
+        self.assertEqual(snap['schema'], 1)
+        self.assertIn('freq_cur', snap['cpu'])
+        self.assertIn('buffers', snap['mem'])
+        self.assertIn('nvme', snap)
+        if snap['net']:
+            for d in snap['net']:
+                self.assertFalse(d['iface'] == 'lo' or
+                                 d['iface'].startswith(('veth', 'br-',
+                                                        'docker', 'virbr')))
 
 
 if __name__ == '__main__':
