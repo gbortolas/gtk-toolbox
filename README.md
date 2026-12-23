@@ -1,100 +1,87 @@
 # gtk-toolbox
 
-Coleção de utilitários GTK para o desktop Linux. Hoje: **wallpaper-slideshow**.
+Coleção de utilitários GTK para o desktop Linux. Hoje: **wallpaper-slideshow**
+e **system-monitor**.
 
 <p align="center">
   <img src="wallpaper-slideshow/docs/screenshot-3.0.png" alt="Wallpaper Slideshow 3.0" width="640">
 </p>
 
-## wallpaper-slideshow
+## system-monitor
 
-Troca o wallpaper do GNOME/Pop!_OS por uma imagem de uma pasta (aleatório ou
-sequencial), agendado por **systemd user timer**. **Sem extensão do
-gnome-shell** — nenhum código roda dentro do shell, então o desktop não trava
-por causa do slideshow.
+Monitor de sistema para GNOME/Pop!_OS **sem extensão do shell**: gráficos em
+tempo real de CPU (por core + total), memória/swap, rede e discos,
+temperaturas e uma lista de processos com filtro, ordenação e **kill com
+confirmação**.
 
-Toda a lógica vive num CLI Python único (`wallpaper-slideshow`); a interface
-GTK4/libadwaita conversa com ele via `status --json`, `list --json` e os
-subcomandos de ação.
+Toda a lógica vive num CLI Python único (`system-monitor`, stdlib pura) que
+lê `/proc` e `/sys`; a interface GTK4/libadwaita é só uma cara e conversa com
+ele via `watch --json` (stream de 1 linha JSON/s), `processes --json` e
+`kill`.
 
 ## Instalação (um jeito só: o .deb)
 
-Duplo clique no `.deb` (ou `sudo apt install ./wallpaper-slideshow_*.deb`).
-O instalador pede a senha **uma vez** — é do formato: dpkg escreve em
-`/usr`, caminho de sistema. O postinst liga o timer do usuário
-automaticamente quando há sessão gráfica ativa.
+Duplo clique no `.deb` (ou `sudo apt install ./system-monitor_*.deb`).
+Sem postinst: o monitor não tem serviço nem timer, é sob demanda.
 
 ```bash
 # builds (precisa só de dpkg-deb; appstreamcli valida o metainfo se existir):
-make deb        # gera dist/wallpaper-slideshow_<versão>_all.deb
-make test       # 46 testes unittest + checagem de sintaxe do build
+make deb-monitor    # gera dist/system-monitor_<versão>_all.deb
+make test-monitor   # 36 testes unittest + checagem de sintaxe do build
 ```
 
-Dependências: `python3`, `python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`,
-`gir1.2-gdkpixbuf-2.0`, `gsettings-desktop-schemas`. A UI usa o
-`/usr/bin/python3` do sistema (o que tem `gi`); o CLI é stdlib pura e roda
-em qualquer python3.
-
-## Migração 2.x → 3.0
-
-Automática: o primeiro `status`/`list`/`apply` (ou a UI ao abrir) roda o
-`migrate`, que faz, em ordem e de forma idempotente:
-
-1. `config` legado (`KEY="value"`) → `config.json`
-2. `state` legado (uma linha) → `state.json`
-3. service unit do usuário em `~/.config/systemd/user` cujo `ExecStart`
-   não é a do pacote → removida (a de `/lib/systemd/user` assume)
-4. `wallpaper-slideshow` e `wallpaper-slideshow-ui` de `~/.local/bin`
-   → backup em `~/.config/wallpaper-slideshow/legacy-bin/` (o `/usr/bin` assume)
-
-Para ver sem executar: `wallpaper-slideshow migrate --dry-run`.
-
-**Depois de instalar o .deb por cima de um 2.x**, rode uma vez:
-
-```bash
-wallpaper-slideshow migrate
-systemctl --user daemon-reload
-systemctl --user restart wallpaper-slideshow.timer
-```
+Dependências: `python3`, `python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1`. A
+UI usa o `/usr/bin/python3` do sistema (o que tem `gi`); o CLI é stdlib pura
+e roda em qualquer python3.
 
 ## Uso
 
-**Pela interface** (menu de aplicações → *Wallpaper Slideshow*): galeria de
-thumbnails com badge do wallpaper atual (clique aplica na hora), preview
-grande, e preferências — pasta, intervalo, modo e troca automática.
+**Pela interface** (menu de aplicações → *System Monitor*):
+
+- **Recursos**: gráfico de CPU (32 linhas de cores + total destacado),
+  memória e swap, rede (rx/tx por interface), temperaturas (k10temp +
+  amdgpu) e discos (uso + read/write).
+- **Processos**: ColumnView com PID, usuário, CPU%, MEM%, RSS e nome;
+  busca por nome/cmd, ordenação (CPU/MEM/RSS/Nome/PID, ↑/↓) e **kill** com
+  diálogo de confirmação e toast do resultado.
 
 **Pelo CLI**:
 
 | Comando | O que faz |
 |---|---|
-| `wallpaper-slideshow apply` | aplica a próxima imagem (shuffle ou sequência) |
-| `wallpaper-slideshow set CAMINHO` | aplica uma imagem específica |
-| `wallpaper-slideshow status` | JSON: pasta, modo, atual, próxima, timer |
-| `wallpaper-slideshow list` | JSON: imagens da pasta (natural sort) |
-| `wallpaper-slideshow set-dir PASTA` | troca a pasta |
-| `wallpaper-slideshow set-mode shuffle\|sequential` | troca o modo |
-| `wallpaper-slideshow set-interval 45 min` | reescreve o timer (s\|min\|h) |
-| `wallpaper-slideshow enable\|disable` | liga/desliga o timer do usuário |
-| `wallpaper-slideshow migrate [--dry-run]` | migração 2.x → 3.0 |
-
-## Configuração
-
-`~/.config/wallpaper-slideshow/`:
-
-- `config.json` — `{"version": 1, "dir": "...", "mode": "shuffle"}`
-- `state.json` — última imagem aplicada (o "de quem" da sequência)
-- `legacy-bin/` — backup dos scripts 2.x, se houve migração
-
-`~/.config/systemd/user/wallpaper-slideshow.timer` — override do timer
-(onde o `set-interval` escreve; sem ele, vale o do pacote).
-
-## Desinstalação
-
-```bash
-sudo apt remove wallpaper-slideshow   # postrm desliga o timer
-```
+| `system-monitor sample [--json]` | um snapshot (duas leituras p/ deltas) |
+| `system-monitor watch [--json] [--count N]` | stream de snapshots (1 linha/s) |
+| `system-monitor processes [--json] [--interval S]` | lista de processos |
+| `system-monitor kill PID [--signal TERM\|KILL\|INT\|HUP] [--json]` | envia sinal a um processo |
+| `system-monitor version` | imprime a versão |
 
 ## Solução de problemas
+
+### system-monitor
+
+- **UI não abre pelo menu**: precisa do `/usr/bin/python3` (tem `gi`);
+  um `python3` do PATH sem PyGObject (conda etc.) não roda a UI.
+- **Título de coluna ou readout sem desenho** (labels faltando): bug do
+  renderer GL do GTK 4.6 + DRI3 (glyph atlas do driver) — a UI já força
+  `GSK_RENDERER=cairo` por padrão.
+- **Coluna KILL sumida / sem scrollbar**: no GTK 4.6 o ColumnView
+  dimensiona as colunas pela largura natural dos filhos (cmdlines de
+  34 mil px!) e o ScrolledWindow policy NEVER não constende abaixo do
+  mínimo. Fix: larguras fixas por coluna (PID/USER/CPU%/MEM%/RSS) +
+  KILL 46px + NAME com `set_expand`.
+- **Lista rolando pro fim sozinha a cada rebuild de 2.6 s**: o press no
+  botão de kill roubava o foco e o rebuild rolava o item focado pra
+  tela. Fix: `set_focusable(False)` no botão + o rebuild preserva o
+  `vadjustment`.
+- **Botão de kill 10×10**: a célula do 4.6 dimensiona pelo tamanho
+  natural do filho; sem `set_size_request(40, 40)` ele encolhe.
+- **Diálogo de kill não abre** (`Adw.MessageDialog` → AttributeError):
+  exige libadwaita **1.2**; o 1.1.7 do Pop!_OS 22.04 não tem nenhum
+  dialog (MessageDialog=1.2, AlertDialog=1.4). Fix: `Gtk.MessageDialog`
+  do GTK 4.6, com o heading appended no message area (o 4.6 também não
+  tem `set_text`).
+
+### wallpaper-slideshow
 
 - **`systemctl --user is-active wallpaper-slideshow.timer` → `failed`**:
   o systemd 249 recusa ligar um timer cuja unit-gatilho não está carregada

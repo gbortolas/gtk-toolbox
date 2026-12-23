@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.gbortolas.system-monitor</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>System Monitor</name>
+  <summary>System monitor for GNOME without a shell extension</summary>
+  <summary xml:lang="pt_BR">Monitor de sistema para GNOME sem extensão do shell</summary>
+  <description>
+    <p>
+      Monitor de CPU (por core + total), memória e swap, rede, discos e
+      temperaturas com gráficos em tempo real, além de lista de processos
+      com filtro, ordenação e kill com confirmação.
+    </p>
+    <p>
+      Toda a lógica vive num CLI Python único (system-monitor) que lê
+      /proc e /sys; a interface GTK4/libadwaita é só uma cara e conversa com
+      o CLI via watch --json (stream de 1 linha JSON por segundo),
+      processes --json e kill. Nenhum código roda dentro do
+      gnome-shell — o desktop não trava por causa do monitor.
+    </p>
+  </description>
+  <categories>
+    <category>Utility</category>
+    <category>System</category>
+  </categories>
+  <provides>
+    <binary>system-monitor</binary>
+    <binary>system-monitor-ui</binary>
+  </provides>
+  <launchable type="desktop-id">system-monitor-ui.desktop</launchable>
+  <url type="homepage">https://github.com/gbortolas/gtk-toolbox</url>
+  <update_contact>gbortolas@users.noreply.github.com</update_contact>
+  <releases>
+    <release version="1.0.0" date="2026-12-23"/>
+  </releases>
+</component>

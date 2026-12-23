@@ -1,0 +1,603 @@
+#!/usr/bin/python3
+# system-monitor-ui — a cara do monitor: GTK4 + libadwaita.
+#
+# Zero lógica própria: toda leitura (/proc, /sys, deltas) vive no CLI
+# `system-monitor`; a UI só conversa com ele via `watch --json` (stream de
+# 1 linha JSON/s) e `processes --json`. Gráficos são DrawingArea + cairo
+# com ring buffer (GTK 4 não tem widget de chart).
+#
+# Layout: ViewStack (Recursos | Processos). Recursos = cards CPU (linha por
+# core + total), Memória+swap, Rede, e grupos de temperaturas/discos.
+import collections
+import colorsys
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+# GTK 4.6 + DRI3 (Pop!_OS 22.04): o renderer GL do GTK deixa alguns labels
+# sem desenho (glyph atlas do driver); o cairo renderiza igual. Mesmo
+# setdefault do wallpaper-slideshow.
+os.environ.setdefault('GSK_RENDERER', 'cairo')
+
+import gi
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+from gi.repository import Adw, Gtk, Gio, GLib, GObject  # noqa: E402
+
+VERSION = '1.0.0'
+APP_ID = 'dev.gbortolas.system-monitor'
+CHART_POINTS = 120          # 2 minutos de histórico a 1 Hz
+GRID = (0.55, 0.58, 0.63)
+
+# ---------------- i18n (catálogo embutido, en → pt) ----------------
+
+LANG = (os.environ.get('LC_ALL') or os.environ.get('LC_MESSAGES')
+        or os.environ.get('LANG') or '')
+_PT = LANG.startswith('pt')
+
+_CATALOG = {
+    'resources': 'recursos',
+    'processes': 'processos',
+    'memory': 'memória',
+    'swap': 'swap',
+    'network': 'rede',
+    'temperatures': 'temperatures',
+    'temperaturas': 'temperaturas',
+    'disks': 'discos',
+    'cores': 'núcleos',
+    'used of': 'usado de',
+    'no cli': 'CLI system-monitor não encontrado no PATH',
+    'search processes': 'buscar processo…',
+    'cancel': 'Cancelar',
+    'kill': 'Matar',
+    'kill confirm': 'Matar "{name}"?',
+    'kill sent': '{name} (pid {pid}) — sinal enviado',
+    'kill denied': 'sem permissão para {name} (pid {pid})',
+    'kill gone': '{name} (pid {pid}) já era',
+}
+
+
+def _(text):
+    return _CATALOG.get(text, text) if _PT else text
+
+
+def find_cli():
+    """O CLI mora ao lado (repo ou /usr/bin); senão, no PATH."""
+    local = Path(__file__).resolve().parent / 'system-monitor'
+    if local.exists():
+        return str(local)
+    return shutil.which('system-monitor')
+
+
+def human_bytes(n):
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if abs(n) < 1024 or unit == 'TiB':
+            return f'{n:.0f} {unit}' if unit == 'B' else f'{n:.1f} {unit}'
+        n /= 1024.0
+
+
+def hue(i, count):
+    return colorsys.hsv_to_rgb((i / max(count, 1)) % 1.0, 0.62, 0.85)
+
+
+# ---------------- gráfico (DrawingArea + cairo) ----------------
+
+class Chart(Gtk.DrawingArea):
+    """Séries = [{'name', 'rgb', 'width', 'values': deque}]. O valor mais
+    recente fica à direita; `scale` é o teto do eixo Y (0 é o chão)."""
+
+    def __init__(self, series, scale=100.0, height=150):
+        super().__init__()
+        self.series = series
+        self.scale = scale
+        self.readout = ''
+        self.set_size_request(-1, height)
+        self.set_draw_func(self._draw)
+
+    def set_scale(self, scale):
+        self.scale = scale
+        self.queue_draw()
+
+    def append(self, values):
+        for ser, val in zip(self.series, values):
+            ser['values'].append(val)
+        self.queue_draw()
+
+    def _draw(self, _area, cr, width, height):
+        cap = self.series[0]['values'].maxlen
+        count = len(self.series[0]['values'])
+        scale = max(self.scale, 1e-9)
+        cr.set_source_rgba(*GRID, 0.12)
+        cr.set_line_width(1)
+        for frac in (0.25, 0.5, 0.75):
+            y = height * frac
+            cr.move_to(0, y)
+            cr.line_to(width, y)
+        cr.stroke()
+        if count >= 2:
+            for ser in self.series:
+                cr.set_source_rgb(*ser['rgb'])
+                cr.set_line_width(ser.get('width', 1.2))
+                first = True
+                for i, val in enumerate(ser['values']):
+                    x = (i + cap - count) / (cap - 1) * width
+                    y = height - 2 - min(val / scale, 1.0) * (height - 4)
+                    if first:
+                        cr.move_to(x, y)
+                        first = False
+                    else:
+                        cr.line_to(x, y)
+                cr.stroke()
+        if self.readout:
+            cr.set_source_rgba(*GRID, 0.95)
+            cr.set_font_size(11)
+            cr.move_to(8, 16)
+            cr.show_text(self.readout)
+
+
+def _series(pairs):
+    return [{'name': name, 'rgb': rgb, 'width': width,
+             'values': collections.deque(maxlen=CHART_POINTS)}
+            for name, rgb, width in pairs]
+
+
+# ---------------- linha de processo (GObject p/ ListStore) ----------------
+
+class ProcRow(GObject.Object):
+    """Pacote do dict da linha — ColumnView/ListStore exigem GObject."""
+
+    def __init__(self, data):
+        super().__init__()
+        self.data = data
+
+
+# Título da coluna → chave de ordenação (e formato da célula)
+PROC_COLUMNS = (
+    ('PID', 'pid', 'right'),
+    ('USER', 'user', 'left'),
+    ('CPU %', 'cpu', 'right'),
+    ('MEM %', 'mem', 'right'),
+    ('RSS', 'rss', 'right'),
+    ('NAME', 'name', 'left'),
+)
+
+
+def _proc_cell(row, key, align):
+    if key == 'rss':
+        return human_bytes(row['rss'])
+    if key == 'cpu':
+        return f"{row['cpu']:.1f}"
+    if key == 'mem':
+        return f"{row['mem']:.1f}"
+    if key == 'pid':
+        return str(row['pid'])
+    return row[key]
+
+
+def _text_factory(key, align):
+    f = Gtk.SignalListItemFactory()
+
+    def setup(_f, item):
+        label = Gtk.Label(xalign=1.0 if align == 'right' else 0.0)
+        label.set_ellipsize(2)  # PANGO_ELLIPSIZE_END (3 = invalido!)
+        item.set_child(label)
+
+    def bind(_f, item):
+        item.get_child().set_text(_proc_cell(item.get_item().data, key, align))
+
+    f.connect('setup', setup)
+    f.connect('bind', bind)
+    return f
+
+
+_RESP_CANCEL = 1
+_RESP_KILL = 2
+
+
+def _kill_factory():
+    f = Gtk.SignalListItemFactory()
+
+    def setup(_f, item):
+        btn = Gtk.Button(icon_name='user-trash-symbolic',
+                         valign=Gtk.Align.CENTER)
+        btn.add_css_class('flat')
+        btn.set_tooltip_text('matar processo')
+        # sem foco: o press roubaria o foco e o rebuild de 2.6 s rolando
+        # o item focado pra tela jogaria o viewport pro fim da lista.
+        btn.set_focusable(False)
+        # o CellArea/ListItemWidget do 4.6 dimensiona a celula pelo
+        # tamanho natural do filho: sem request o button fica ~10x10.
+        btn.set_halign(Gtk.Align.FILL)
+        btn.set_hexpand(True)
+        btn.set_size_request(40, 40)
+        btn._pid = 0
+        btn.connect('clicked', _on_kill_clicked)
+        item.set_child(btn)
+
+    def bind(_f, item):
+        item.get_child()._pid = item.get_item().data['pid']
+
+    f.connect('setup', setup)
+    f.connect('bind', bind)
+    return f
+
+
+def _on_kill_clicked(btn):
+    win = btn.get_root()
+    if win is not None:
+        win._kill_prompt(btn._pid)
+
+
+# ---------------- janela ----------------
+
+class MonitorWindow(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app)
+        self.cli = app.cli
+        self.set_default_size(980, 760)
+        self.set_title('System Monitor')
+        self._watch_proc = None
+        self._disk_rows = {}
+        self._temp_rows = {}
+
+        stack = Adw.ViewStack()
+        switcher = Adw.ViewSwitcher()
+        switcher.set_stack(stack)
+        header = Adw.HeaderBar()
+        header.set_title_widget(switcher)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        content.append(header)
+        stack.set_vexpand(True)
+        content.append(stack)
+
+        scroller, page = self._scrolled_page()
+        stack.add_titled(scroller, 'recursos', _('resources').title())
+        # CPU: 32 linhas finas + total destacada
+        self.cpu_chart = Chart(_series(
+            [(f'core{i}', hue(i, 32), 1.0) for i in range(32)] +
+            [('total', (0.98, 0.98, 1.0), 2.2)]))
+        page.append(self._card('CPU', self.cpu_chart))
+
+        # Memória + swap
+        self.mem_chart = Chart(_series([
+            ('used', (0.45, 0.72, 0.95), 1.8),
+            ('swap', (0.95, 0.62, 0.28), 1.2),
+        ]), scale=1)
+        page.append(self._card(_('memory'), self.mem_chart))
+
+        # Rede
+        self.net_chart = Chart(_series([
+            ('rx', (0.45, 0.85, 0.55), 1.6),
+            ('tx', (0.95, 0.62, 0.28), 1.2),
+        ]), scale=10240)
+        page.append(self._card(_('network'), self.net_chart))
+
+        # Temperaturas
+        temps_group = Adw.PreferencesGroup(title=_('temperatures'))
+        for key, title in (('cpu', 'CPU'), ('ccd1', 'CCD1'),
+                           ('ccd2', 'CCD2'), ('igpu', 'iGPU')):
+            row = Adw.ActionRow(title=title)
+            self._temp_rows[key] = row
+            temps_group.add(row)
+        page.append(temps_group)
+
+        # Discos
+        self.disks_group = Adw.PreferencesGroup(title=_('disks'))
+        page.append(self.disks_group)
+
+        overlay = Adw.ToastOverlay()
+        overlay.set_child(content)
+        self._toast_overlay = overlay
+        self.set_content(overlay)
+
+        self._stack = stack
+        self._build_processes_page(stack)
+
+        # SYSTEM_MONITOR_TAB=recursos|processos: aba inicial (teste,
+        # atalhos, desktop file).
+        tab = os.environ.get('SYSTEM_MONITOR_TAB', 'recursos')
+        if tab in ('recursos', 'processos'):
+            stack.set_visible_child_name(tab)
+
+    def _scrolled_page(self):
+        """Página com rolagem própria (o ScrolledWindow entra na stack)."""
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        page.set_margin_top(18)
+        page.set_margin_bottom(18)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
+        scroller.set_child(page)
+        return scroller, page
+
+    def _card(self, title, chart):
+        frame = Adw.PreferencesGroup(title=title)
+        chart_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        chart_box.append(chart)
+        holder = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        holder.append(chart_box)
+        frame.add(holder)
+        return frame
+
+    # ---------------- página Processos (T03) ----------------
+
+    def _build_processes_page(self, stack):
+        # toolbar fixa fora do ScrolledWindow: dentro dele, um rebuild
+        # que puxe o scroll rolaria a toolbar pra fora da tela.
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        page.set_margin_top(12)
+        page.set_margin_bottom(12)
+        page.set_margin_start(18)
+        page.set_margin_end(18)
+
+        toolbar = Gtk.Box(spacing=8)
+        self.search_entry = Gtk.SearchEntry()
+        self.search_entry.set_hexpand(True)
+        self.search_entry.connect('search-changed',
+                                  lambda *_: self._rebuild_rows())
+        toolbar.append(self.search_entry)
+
+        self.sort_options = ('cpu', 'mem', 'rss', 'name', 'pid')
+        sort_labels = ['CPU %', 'MEM %', 'RSS', 'Nome', 'PID']
+        self.sort_dropdown = Gtk.DropDown(
+            model=Gtk.StringList.new(sort_labels))
+        self.sort_dropdown.set_selected(0)
+        self.sort_dropdown.connect('notify::selected',
+                                   self._on_sort_selected)
+        toolbar.append(self.sort_dropdown)
+
+        self.order_btn = Gtk.Button(label='↓')
+        self.order_btn.set_tooltip_text('ordem')
+        self.order_btn.connect('clicked', self._on_order_clicked)
+        toolbar.append(self.order_btn)
+        page.append(toolbar)
+
+        # ColumnView
+        self._all_rows = []
+        self._sort_key = 'cpu'
+        self._sort_desc = True
+        self._proc_stop = False
+        self.proc_store = Gio.ListStore.new(ProcRow)
+        selection = Gtk.SingleSelection(model=self.proc_store)
+        cv = Gtk.ColumnView(model=selection)
+        cv.set_show_column_separators(True)
+        cv.set_vexpand(True)
+        self.proc_view = cv
+
+        for title, key, align in PROC_COLUMNS:
+            column = Gtk.ColumnViewColumn(
+                title=title, factory=_text_factory(key, align))
+            column.set_resizable(True)
+            # larguras fixas: sem elas o ColumnView calcula a largura
+            # natural a partir dos cmdlines (34 mil px!) e o ScrolledWindow
+            # com policy NEVER nao consegue constender abaixo do minimo do
+            # filho — a coluna KILL ia parar fora da tela, sem scrollbar.
+            fixed = {'PID': 90, 'USER': 130, 'CPU %': 80,
+                     'MEM %': 80, 'RSS': 100}.get(title)
+            if fixed is not None:
+                column.set_fixed_width(fixed)
+            else:
+                column.set_expand(title == 'NAME')
+            cv.append_column(column)
+        kill_col = Gtk.ColumnViewColumn(title='', factory=_kill_factory())
+        kill_col.set_resizable(False)
+        kill_col.set_fixed_width(46)
+        cv.append_column(kill_col)
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_child(cv)
+        scroller.set_vexpand(True)
+        page.append(scroller)
+        self._proc_scroller = scroller
+        stack.add_titled(page, 'processos', _('processes').title())
+        self.processes_page = page
+
+    def _on_sort_selected(self, _dropdown, _param):
+        key = self.sort_options[self.sort_dropdown.get_selected()]
+        if key == self._sort_key:
+            self._sort_desc = not self._sort_desc
+        else:
+            self._sort_key = key
+            self._sort_desc = True
+        self._sync_order_btn()
+        self._rebuild_rows()
+
+    def _on_order_clicked(self, _btn):
+        self._sort_desc = not self._sort_desc
+        self._sync_order_btn()
+        self._rebuild_rows()
+
+    def _sync_order_btn(self):
+        self.order_btn.set_label('↓' if self._sort_desc else '↑')
+
+    def _rebuild_rows(self):
+        query = self.search_entry.get_text().lower().strip()
+        rows = self._all_rows
+        if query:
+            rows = [r for r in rows
+                    if query in r['name'].lower() or query in r['cmd'].lower()]
+        key = {'pid': lambda r: r['pid'],
+               'user': lambda r: r['user'].lower(),
+               'cpu': lambda r: r['cpu'],
+               'mem': lambda r: r['mem'],
+               'rss': lambda r: r['rss'],
+               'name': lambda r: r['name'].lower()}[self._sort_key]
+        rows = sorted(rows, key=key, reverse=self._sort_desc)
+        # preserva a posicao de rolagem entre rebuilds
+        vadj = self._proc_scroller.get_vadjustment()
+        scroll = vadj.get_value()
+        self.proc_store.remove_all()
+        for row in rows:
+            self.proc_store.append(ProcRow(row))
+        vadj.set_value(scroll)
+
+    def _on_rows(self, rows):
+        self._all_rows = rows
+        self._rebuild_rows()
+        return False
+
+    def start_processes(self):
+        if not self.cli:
+            return
+        threading.Thread(target=self._proc_loop, daemon=True).start()
+
+    def _proc_loop(self):
+        while not self._proc_stop:
+            try:
+                proc = subprocess.run(
+                    [self.cli, 'processes', '--json', '--interval', '0.5'],
+                    capture_output=True, text=True, timeout=10)
+                rows = json.loads(proc.stdout)
+            except (subprocess.TimeoutExpired, ValueError, OSError):
+                rows = []
+            if rows and not self._proc_stop:
+                GLib.idle_add(self._on_rows, rows)
+            for _ in range(40):  # 2 s em passos de 50 ms (mata rápido no stop)
+                if self._proc_stop:
+                    return
+                time.sleep(0.05)
+
+    # ---------------- kill ----------------
+
+    def _kill_prompt(self, pid):
+        row = next((r for r in self._all_rows if r['pid'] == pid), None)
+        name = row['name'] if row else str(pid)
+        # Adw.MessageDialog exige libadwaita 1.2 e o Adw 1.1.7 do
+        # Pop!_OS 22.04 não tem NENHUM dialog (MessageDialog=1.2,
+        # AlertDialog=1.4): usa o Gtk.MessageDialog do GTK 4.6, que
+        # também não tem set_text — o heading vai no message area.
+        dlg = Gtk.MessageDialog(transient_for=self, modal=True)
+        area = dlg.get_message_area()
+        label = Gtk.Label(label=_('kill confirm').format(name=name),
+                         xalign=0.0, wrap=True)
+        label.set_hexpand(True)
+        area.append(label)
+        dlg.add_button(_('cancel'), _RESP_CANCEL)
+        kill = dlg.add_button(_('kill'), _RESP_KILL)
+        kill.add_css_class('destructive-action')
+        dlg.set_default_response(_RESP_CANCEL)
+        dlg.connect('response', self._on_kill_response, pid, name)
+        dlg.present()
+
+    def _on_kill_response(self, dlg, response, pid, name):
+        dlg.destroy()
+        if response != _RESP_KILL:
+            return
+        try:
+            proc = subprocess.run(
+                [self.cli, 'kill', str(pid), '--signal', 'TERM', '--json'],
+                capture_output=True, text=True, timeout=5)
+            res = json.loads(proc.stdout)
+        except (subprocess.TimeoutExpired, ValueError, OSError):
+            res = {'ok': False}
+        if res.get('ok'):
+            msg = _('kill sent').format(name=name, pid=pid)
+        elif res.get('error') == 'no such process':
+            msg = _('kill gone').format(name=name, pid=pid)
+        else:
+            msg = _('kill denied').format(name=name, pid=pid)
+        self.toast(msg)
+
+    def toast(self, text):
+        self._toast_overlay.add_toast(Adw.Toast.new(text))
+
+    # ---------------- stream do watch ----------------
+
+    def start_watch(self):
+        if not self.cli:
+            self.toast(_('no cli'))
+            return
+        self._watch_proc = subprocess.Popen(
+            [self.cli, 'watch', '--json', '--interval', '1'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        threading.Thread(target=self._watch_loop, daemon=True).start()
+
+    def _watch_loop(self):
+        for line in self._watch_proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                snap = json.loads(line)
+            except ValueError:
+                continue
+            GLib.idle_add(self._on_snap, snap)
+
+    def _on_snap(self, snap):
+        cores = snap['cpu']['cores']
+        self.cpu_chart.set_scale(100)
+        self.cpu_chart.readout = f"{snap['cpu']['total']:.1f}%"
+        self.cpu_chart.append(cores + [snap['cpu']['total']])
+
+        mem = snap['mem']
+        self.mem_chart.set_scale(mem['total'] or 1)
+        self.mem_chart.readout = (f"{human_bytes(mem['used'])} / "
+                                  f"{human_bytes(mem['total'])}")
+        self.mem_chart.append([mem['used'], mem['swap_used']])
+
+        net = snap['net']
+        rx = sum(d['rx'] for d in net)
+        tx = sum(d['tx'] for d in net)
+        self.net_chart.set_scale(max(rx, tx, 10240) * 1.15)
+        top = sorted((d for d in net if d['rx'] + d['tx'] > 0),
+                     key=lambda d: -(d['rx'] + d['tx']))[:3]
+        self.net_chart.readout = '  ·  '.join(
+            f"{d['iface']} {human_bytes(d['rx'])}/s ↓ "
+            f"{human_bytes(d['tx'])}/s ↑" for d in top) or '—'
+        self.net_chart.append([rx, tx])
+
+        for key, row in self._temp_rows.items():
+            val = snap['temps'].get(key)
+            row.set_subtitle(f'{val:.1f} °C' if val is not None else '—')
+
+        self._update_disks(snap['disks'])
+        return False
+
+    def _update_disks(self, disks):
+        for disk in disks:
+            row = self._disk_rows.get(disk['mount'])
+            if row is None:
+                row = Adw.ActionRow(title=disk['mount'])
+                self._disk_rows[disk['mount']] = row
+                self.disks_group.add(row)
+            pct = disk['used'] / disk['total'] * 100 if disk['total'] else 0
+            row.set_subtitle(
+                f'{pct:.0f}% de {human_bytes(disk["total"])} · '
+                f'↓ {human_bytes(disk["read"])}/s '
+                f'↑ {human_bytes(disk["write"])}/s')
+
+    def do_destroy(self):
+        self._proc_stop = True
+        if self._watch_proc and self._watch_proc.poll() is None:
+            self._watch_proc.terminate()
+        super().do_destroy()
+
+
+# ---------------- aplicação ----------------
+
+class MonitorApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.cli = find_cli()
+        self.connect('activate', self.on_activate)
+
+    def on_activate(self, _app):
+        win = MonitorWindow(self)
+        win.present()
+        win.start_watch()
+        win.start_processes()
+
+
+def main():
+    return MonitorApp().run(None)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -1,0 +1,501 @@
+#!/usr/bin/python3
+# system-monitor — o cérebro do monitor de sistema.
+#
+# Toda a lógica vive aqui: leitura de /proc e /sys (cpu, mem, rede, discos,
+# temperaturas), lista de processos com CPU% por delta e o kill. A UI é só
+# uma cara: ela conversa com este CLI via `watch --json` (stream de 1 linha
+# JSON por segundo), `processes --json` e `kill`.
+#
+# Subcomandos:
+#   sample [--json] [--interval S]   um snapshot (duas leituras p/ deltas)
+#   watch [--json] [--count N] [--interval S]   stream JSON (1 linha/s)
+#   processes [--json] [--interval S] [--sort cpu|mem|name|pid]
+#   kill PID [--signal TERM|KILL|INT|HUP] [--json]
+#   version
+#
+# Stdlib pura (sem gi): roda em qualquer python3. /proc e /sys são a fonte
+# única; GPU (nvidia-smi) entra na fase 2.
+import argparse
+import json
+import os
+import pwd
+import shutil
+import signal
+import sys
+import time
+
+VERSION = '1.0.0'
+APP_NAME = 'system-monitor'
+
+HZ = os.sysconf('SC_CLK_TCK')
+
+# Falsos sistemas de arquivos que não merecem aparecer na aba de discos.
+PSEUDO_FS = {
+    'proc', 'sysfs', 'devtmpfs', 'devpts', 'tmpfs', 'cgroup', 'cgroup2',
+    'pstore', 'debugfs', 'tracefs', 'autofs', 'mqueue', 'hugetlbfs',
+    'binfmt_misc', 'configfs', 'fusectl', 'ramfs', 'nsfs', 'bpf',
+    'rpc_pipefs', 'sunrpc', 'securityfs', 'efivarfs', 'fuse.gvfsd-fuse',
+    'fuse.portal', 'squashfs',
+}
+
+SIGNALS = {
+    'TERM': signal.SIGTERM, 'KILL': signal.SIGKILL,
+    'INT': signal.SIGINT, 'HUP': signal.SIGHUP,
+}
+
+
+# ---------------- leituras de /proc e /sys ----------------
+
+def read_cpu(root='/proc'):
+    """{total: [jiffies], cores: [(nome, [jiffies]), ...]} de /proc/stat."""
+    total, cores = None, []
+    with open(os.path.join(root, 'stat')) as fh:
+        for line in fh:
+            if not line.startswith('cpu'):
+                break
+            parts = [int(x) for x in line.split()[1:]]
+            if line.startswith('cpu '):
+                total = parts
+            elif line[:3] == 'cpu' and line[3:4].isdigit():
+                cores.append((line.split()[0], parts))
+    cores.sort(key=lambda c: int(c[0][3:]))
+    return {'total': total, 'cores': cores}
+
+
+def _pct_jiffies(prev, cur):
+    """% de uso entre duas leituras de jiffies (idle = idle + iowait)."""
+    dt = [c - p for p, c in zip(prev, cur)]
+    span = sum(dt[:8])
+    if span <= 0:
+        return 0.0
+    idle = dt[3] + dt[4]  # idle + iowait
+    return max(0.0, min(100.0, (span - idle) / span * 100.0))
+
+
+def cpu_delta(prev, cur):
+    """{total: %, cores: [(nome, %)]} a partir de duas leituras de read_cpu."""
+    if not prev or not cur:
+        return {'total': 0.0, 'cores': []}
+    return {
+        'total': round(_pct_jiffies(prev['total'], cur['total']), 1),
+        'cores': [(name, round(_pct_jiffies(p, c), 1))
+                  for (name, p), (_, c) in zip(prev['cores'], cur['cores'])],
+    }
+
+
+def read_meminfo(root='/proc'):
+    """meminfo em bytes: total, usado (total-available), swap."""
+    info = {}
+    with open(os.path.join(root, 'meminfo')) as fh:
+        for line in fh:
+            key, _, rest = line.partition(':')
+            info[key.strip()] = int(rest.split()[0]) * 1024
+    total = info.get('MemTotal', 0)
+    available = info.get('MemAvailable', info.get('MemFree', 0))
+    swap_total = info.get('SwapTotal', 0)
+    return {
+        'total': total,
+        'used': total - available,
+        'available': available,
+        'swap_total': swap_total,
+        'swap_used': swap_total - info.get('SwapFree', 0),
+    }
+
+
+def read_loadavg(root='/proc'):
+    with open(os.path.join(root, 'loadavg')) as fh:
+        return [float(x) for x in fh.read().split()[:3]]
+
+
+def read_uptime(root='/proc'):
+    with open(os.path.join(root, 'uptime')) as fh:
+        return float(fh.read().split()[0])
+
+
+def read_netdev(root='/proc'):
+    """{iface: (rx_bytes, tx_bytes)} de /proc/net/dev."""
+    out = {}
+    with open(os.path.join(root, 'net', 'dev')) as fh:
+        next(fh)
+        next(fh)
+        for line in fh:
+            name, _, rest = line.partition(':')
+            fields = rest.split()
+            out[name.strip()] = (int(fields[0]), int(fields[8]))
+    return out
+
+
+def net_delta(prev, cur, interval):
+    """{iface: {rx, tx}} em bytes/s entre duas leituras de read_netdev."""
+    out = []
+    for iface, (rx, tx) in cur.items():
+        if iface in prev:
+            prx, ptx = prev[iface]
+            out.append({'iface': iface,
+                        'rx': round((rx - prx) / interval, 1),
+                        'tx': round((tx - ptx) / interval, 1)})
+    out.sort(key=lambda d: d['iface'])
+    return out
+
+
+def read_diskstats(root='/proc'):
+    """{dev: (sectores_lidos, sectores_escritos)} de /proc/diskstats."""
+    out = {}
+    with open(os.path.join(root, 'diskstats')) as fh:
+        for line in fh:
+            f = line.split()
+            if len(f) < 10:
+                continue
+            out[f[2]] = (int(f[5]), int(f[9]))
+    return out
+
+
+def read_mounts(root='/proc'):
+    """[(dev, mountpoint)] filtrando falsos sistemas de arquivos e os
+    mounts temporários de AppImage (/tmp/.mount_*)."""
+    out = []
+    with open(os.path.join(root, 'mounts')) as fh:
+        for line in fh:
+            dev, mount, fstype = line.split()[0], line.split()[1], line.split()[2]
+            if fstype in PSEUDO_FS or mount.startswith('/tmp/.mount_'):
+                continue
+            out.append((dev, mount))
+    return out
+
+
+def read_temps(sysroot='/sys'):
+    """{cpu, ccd1, ccd2, igpu} de /sys/class/hwmon (k10temp + amdgpu)."""
+    out = {}
+    base = os.path.join(sysroot, 'class', 'hwmon')
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return out
+    for hw in names:
+        d = os.path.join(base, hw)
+        try:
+            with open(os.path.join(d, 'name')) as fh:
+                chip = fh.read().strip()
+        except OSError:
+            continue
+        if chip not in ('k10temp', 'coretemp', 'amdgpu'):
+            continue
+        for entry in sorted(os.listdir(d)):
+            # amdgpu também expõe freq*_input/in*_input/power*_input:
+            # só temperatura começa com 'temp'.
+            if not entry.startswith('temp') or not entry.endswith('_input'):
+                continue
+            stem = entry[:-6]
+            try:
+                with open(os.path.join(d, entry)) as fh:
+                    val = int(fh.read()) / 1000.0
+                with open(os.path.join(d, stem + '_label')) as fh:
+                    label = fh.read().strip()
+            except OSError:
+                continue
+            if chip == 'amdgpu':
+                out.setdefault('igpu', val)
+            elif label in ('Tctl', 'Tdie'):
+                out.setdefault('cpu', val)
+            elif label.startswith('Tccd'):
+                out.setdefault('ccd' + label[4:], val)
+    return out
+
+
+# ---------------- snapshot + delta (sample/watch) ----------------
+
+class Sampler:
+    """Uma leitura de tudo; `line(prev)` transforma duas leituras num
+    snapshot com deltas (cpu %, rede e disco em bytes/s)."""
+
+    def __init__(self, root='/proc', sysroot='/sys'):
+        self.root = root
+        self.sysroot = sysroot
+
+    def read(self):
+        return {
+            'cpu': read_cpu(self.root),
+            'meminfo': read_meminfo(self.root),
+            'load': read_loadavg(self.root),
+            'uptime': read_uptime(self.root),
+            'net': read_netdev(self.root),
+            'diskstats': read_diskstats(self.root),
+            'mounts': read_mounts(self.root),
+            'temps': read_temps(self.sysroot),
+        }
+
+    def line(self, prev, cur, interval):
+        snap = cur
+        cpu = cpu_delta(prev['cpu'], cur['cpu'])
+        mem = snap['meminfo']
+        disks = []
+        for dev, mount in snap['mounts']:
+            short = os.path.basename(dev)
+            stats = snap['diskstats'].get(short)
+            rate = (0.0, 0.0)
+            if stats and short in prev['diskstats']:
+                pr, pt = prev['diskstats'][short]
+                rate = (round((stats[0] - pr) * 512 / interval, 1),
+                        round((stats[1] - pt) * 512 / interval, 1))
+            try:
+                du = shutil.disk_usage(mount)
+                total, used = du.total, du.used
+            except OSError:
+                total = used = 0
+            disks.append({'mount': mount, 'dev': short, 'total': total,
+                          'used': used, 'read': rate[0], 'write': rate[1]})
+        return {
+            'ts': time.time(),
+            'uptime': snap['uptime'],
+            'load': snap['load'],
+            'cpu': {'total': cpu['total'],
+                    'cores': [pct for _, pct in cpu['cores']]},
+            'mem': mem,
+            'net': net_delta(prev['net'], snap['net'], interval),
+            'disks': disks,
+            'temps': snap['temps'],
+        }
+
+    def sample(self, interval=0.5):
+        prev = self.read()
+        time.sleep(interval)
+        return self.line(prev, self.read(), interval)
+
+
+# ---------------- processos ----------------
+
+def proc_snapshot(root='/proc'):
+    """Uma passada em /proc/<pid>/: {pid: {...}}."""
+    out = {}
+    for entry in os.listdir(root):
+        if not entry.isdigit():
+            continue
+        d = os.path.join(root, entry)
+        try:
+            with open(os.path.join(d, 'stat')) as fh:
+                stat = fh.read()
+            head, _, rest = stat.rpartition(')')
+            fields = rest.split()
+            # comm pode ter espaço/parênteses: corta pelo último ')' e pelo
+            # último '(' antes dele.
+            comm = head[head.rindex('(') + 1:]
+            with open(os.path.join(d, 'cmdline'), 'rb') as fh:
+                cmd = fh.read().decode('utf-8', 'replace')
+            with open(os.path.join(d, 'status')) as fh:
+                status = fh.read()
+        except OSError:
+            continue
+        uid = threads = None
+        for line in status.splitlines():
+            if line.startswith('Uid:'):
+                uid = int(line.split()[1])
+            elif line.startswith('Threads:'):
+                threads = int(line.split()[1])
+        io = {'read': 0, 'write': 0}
+        try:
+            with open(os.path.join(d, 'io')) as fh:
+                for line in fh:
+                    if line.startswith('read_bytes:'):
+                        io['read'] = int(line.split()[1])
+                    elif line.startswith('write_bytes:'):
+                        io['write'] = int(line.split()[1])
+        except OSError:
+            pass
+        out[int(entry)] = {
+            'ppid': int(fields[1]),
+            'name': comm,
+            'cmd': ' '.join(cmd.split('\0')).strip() or comm,
+            'state': fields[0],
+            'utime': int(fields[11]),
+            'stime': int(fields[12]),
+            'starttime': int(fields[19]),
+            'vsz': int(fields[20]),
+            'rss': int(fields[21]) * 4096,
+            'uid': uid,
+            'threads': threads or 0,
+            'io': io,
+        }
+    return out
+
+
+def proc_delta(prev, cur, interval):
+    """cpu % e io bytes/s por pid entre duas passadas de proc_snapshot."""
+    out = {}
+    for pid, c in cur.items():
+        p = prev.get(pid)
+        if p is None:
+            continue
+        ticks = (c['utime'] - p['utime']) + (c['stime'] - p['stime'])
+        out[pid] = {
+            'cpu': round(ticks / HZ / interval * 100.0, 1),
+            'io_read': round((c['io']['read'] - p['io']['read']) / interval, 1),
+            'io_write': round((c['io']['write'] - p['io']['write']) / interval, 1),
+        }
+    return out
+
+
+def list_processes(root='/proc', interval=0.5, sort='cpu',
+                   mem=None, uptime=None):
+    prev = proc_snapshot(root)
+    time.sleep(interval)
+    cur = proc_snapshot(root)
+    mem = mem or read_meminfo(root)
+    uptime = uptime if uptime is not None else read_uptime(root)
+    rates = proc_delta(prev, cur, interval)
+    rows = []
+    for pid, c in cur.items():
+        rate = rates.get(pid, {'cpu': 0.0, 'io_read': 0.0, 'io_write': 0.0})
+        try:
+            user = pwd.getpwuid(c['uid']).pw_name if c['uid'] is not None else '?'
+        except KeyError:
+            user = str(c['uid'])
+        rows.append({
+            'pid': pid, 'ppid': c['ppid'], 'user': user, 'name': c['name'],
+            'cmd': c['cmd'], 'state': c['state'], 'cpu': rate['cpu'],
+            'mem': round(c['rss'] / mem['total'] * 100.0, 1) if mem['total'] else 0.0,
+            'rss': c['rss'], 'vsz': c['vsz'], 'threads': c['threads'],
+            'io': {'read': rate['io_read'], 'write': rate['io_write']},
+            'elapsed': round(uptime - c['starttime'] / HZ, 1),
+        })
+    key = {'cpu': lambda r: -r['cpu'], 'mem': lambda r: -r['rss'],
+           'name': lambda r: r['name'].lower(), 'pid': lambda r: r['pid']}
+    rows.sort(key=key.get(sort, key['cpu']))
+    return rows
+
+
+def kill_process(pid, sig=signal.SIGTERM):
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return {'ok': False, 'pid': pid, 'error': 'no such process'}
+    except PermissionError:
+        return {'ok': False, 'pid': pid, 'error': 'permission'}
+    return {'ok': True, 'pid': pid, 'signal': sig}
+
+
+# ---------------- saída humana ----------------
+
+def _human_line(snap):
+    cpu = snap['cpu']
+    mem = snap['mem']
+    gib = 1024 ** 3
+    parts = [f"CPU {cpu['total']:.1f}% ({len(cpu['cores'])} cores)",
+             f"load {' '.join(f'{x:.2f}' for x in snap['load'])}",
+             f"MEM {mem['used'] / gib:.1f}/{mem['total'] / gib:.1f} GiB"]
+    if snap['net']:
+        net = ', '.join(f"{d['iface']} {d['rx'] / 1024:.0f}K/{d['tx'] / 1024:.0f}K"
+                        for d in snap['net'][:2])
+        parts.append(f"NET {net} B/s")
+    if snap['temps']:
+        parts.append('TEMPS ' + ' '.join(f'{k} {v:.0f}°C'
+                                         for k, v in snap['temps'].items()))
+    return '  ·  '.join(parts)
+
+
+# ---------------- subcomandos ----------------
+
+def cmd_sample(args):
+    snap = Sampler().sample(args.interval)
+    if args.json:
+        print(json.dumps(snap, ensure_ascii=False))
+    else:
+        print(_human_line(snap))
+    return 0
+
+
+def cmd_watch(args):
+    sampler = Sampler()
+    prev = sampler.read()
+    emitted = 0
+    while True:
+        time.sleep(args.interval)
+        cur = sampler.read()
+        line = sampler.line(prev, cur, args.interval)
+        prev = cur
+        if args.json:
+            print(json.dumps(line, ensure_ascii=False), flush=True)
+        else:
+            print(_human_line(line), flush=True)
+        emitted += 1
+        if args.count and emitted >= args.count:
+            return 0
+
+
+def cmd_processes(args):
+    rows = list_processes(interval=args.interval, sort=args.sort)
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False))
+        return 0
+    print(f"{'PID':>7} {'USER':>10} {'CPU%':>6} {'MEM%':>5} "
+          f"{'RSS':>9}  NAME")
+    for r in rows[:args.top]:
+        print(f"{r['pid']:>7} {r['user']:>10} {r['cpu']:>6.1f} "
+              f"{r['mem']:>5.1f} {r['rss'] / 1024 ** 2:>8.0f}M  {r['name']}")
+    return 0
+
+
+def cmd_kill(args):
+    sig = SIGNALS.get(args.signal, signal.SIGTERM)
+    res = kill_process(args.pid, sig)
+    if args.json:
+        print(json.dumps(res))
+        return 0 if res['ok'] else 1
+    if res['ok']:
+        print(f"sig{args.signal} enviado a {args.pid}")
+    else:
+        print(f"falha em {args.pid}: {res['error']}")
+        return 1
+    return 0
+
+
+def cmd_version(_args):
+    print(VERSION)
+    return 0
+
+
+# ---------------- argparse ----------------
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog=APP_NAME,
+        description='Monitor de sistema: /proc e /sys em JSON, UI por fora.')
+    p.add_argument('--version', action='version', version=f'%(prog)s {VERSION}')
+    sub = p.add_subparsers(dest='cmd', required=True)
+
+    sp = sub.add_parser('sample', help='um snapshot com deltas')
+    sp.add_argument('--json', action='store_true')
+    sp.add_argument('--interval', type=float, default=0.5)
+    sp.set_defaults(fn=cmd_sample)
+
+    sp = sub.add_parser('watch', help='stream de snapshots (1 linha/s)')
+    sp.add_argument('--json', action='store_true')
+    sp.add_argument('--count', type=int, default=0, help='0 = até Ctrl-C')
+    sp.add_argument('--interval', type=float, default=1.0)
+    sp.set_defaults(fn=cmd_watch)
+
+    sp = sub.add_parser('processes', help='lista de processos')
+    sp.add_argument('--json', action='store_true')
+    sp.add_argument('--interval', type=float, default=0.5)
+    sp.add_argument('--sort', choices=('cpu', 'mem', 'name', 'pid'),
+                    default='cpu')
+    sp.add_argument('--top', type=int, default=20)
+    sp.set_defaults(fn=cmd_processes)
+
+    sp = sub.add_parser('kill', help='envia sinal a um processo')
+    sp.add_argument('pid', type=int)
+    sp.add_argument('--signal', default='TERM')
+    sp.add_argument('--json', action='store_true')
+    sp.set_defaults(fn=cmd_kill)
+
+    sp = sub.add_parser('version', help='imprime a versão')
+    sp.set_defaults(fn=cmd_version)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

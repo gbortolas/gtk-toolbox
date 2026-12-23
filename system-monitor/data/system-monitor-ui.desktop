@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=System Monitor
+Comment=Monitor de CPU, memória, rede, discos e processos
+Exec=system-monitor-ui
+Icon=system-monitor
+Terminal=false
+StartupNotify=true
+Categories=Utility;System;
+Keywords=monitor;system;cpu;memory;processes;network;gnome;pop;
